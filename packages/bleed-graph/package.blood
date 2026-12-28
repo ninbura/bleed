@@ -1,0 +1,8 @@
+Package {
+    name: "bleed.graph"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bleed.core", caps: [] }
+    ]
+}

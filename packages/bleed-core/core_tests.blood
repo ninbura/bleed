@@ -1,0 +1,184 @@
+namespace bleed.core
+
+priv const ALL_STATES: [StreamState; 5] = [
+    .Idle,
+    .Priming,
+    .Active,
+    .Draining,
+    .Faulted,
+]
+
+// Row = from, column = to, indexed by `ALL_STATES` order:
+// Idle, Priming, Active, Draining, Faulted.
+priv const EXPECTED_TRANSITIONS: [[bool; 5]; 5] = [
+    [false, true,  false, false, true ], // Idle -> Priming | Faulted
+    [true,  false, true,  false, true ], // Priming -> Idle | Active | Faulted
+    [false, false, false, true,  true ], // Active -> Draining | Faulted
+    [true,  false, false, false, true ], // Draining -> Idle | Faulted
+    [true,  false, false, false, false], // Faulted -> Idle
+]
+
+@budget(max_heap_allocs: 0)
+priv fn check_stream_transitions_zero_alloc() needs { std.r#test.Asserts } {
+    for r in 0..ALL_STATES.len() {
+        for c in 0..ALL_STATES.len() {
+            let from: StreamState = ALL_STATES[r]
+            let to: StreamState = ALL_STATES[c]
+            assert from.can_transition(to) == EXPECTED_TRANSITIONS[r][c]
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_stereo_and_mono_zero_alloc(left: u16, right: u16) -> bool {
+    try {
+        let pair: StereoPair = StereoPair.new(left, right)?
+        let mono: Mono = Mono.new(left)?
+        pair.left() == mono.channel() && pair.right() == right
+    } catch {
+        ChannelMap.Error.Empty => false,
+        ChannelMap.Error.TooFewChannels { .. } => false,
+        ChannelMap.Error.OutOfRange { .. } => false,
+        ChannelMap.Error.DuplicateChannel { .. } => false,
+    }
+}
+
+test "stream states match the complete transition matrix and require draining to idle before restart" {
+    check_stream_transitions_zero_alloc()
+    assert StreamState.Active.is_audible()
+    assert StreamState.Draining.is_audible()
+    assert !StreamState.Idle.is_audible()
+    assert !StreamState.Priming.is_audible()
+    assert !StreamState.Faulted.is_audible()
+    assert StreamState.Priming.is_live()
+    assert StreamState.Active.is_live()
+    assert StreamState.Draining.is_live()
+    assert !StreamState.Idle.is_live()
+    assert !StreamState.Faulted.is_live()
+    // Immediate restart during drain must finish draining into Idle first.
+    assert !StreamState.Draining.can_transition(.Priming)
+    assert StreamState.Draining.can_transition(.Idle)
+    assert StreamState.Idle.can_transition(.Priming)
+}
+
+test "mono, stereo, and multichannel reject out-of-range, empty, and duplicate channels" {
+    assert check_stereo_and_mono_zero_alloc(16, 17)
+    assert !check_stereo_and_mono_zero_alloc(16, 16)
+    assert !check_stereo_and_mono_zero_alloc(MAX_CHANNELS, 0)
+
+    assert try { let _ = ChannelMap.from_channels([])?; false } catch { ChannelMap.Error.Empty => true, _ => ? }
+    assert try { let _ = MultiChannel.new([0, 1])?; false } catch { ChannelMap.Error.TooFewChannels { count } => count == 2, _ => ? }
+    assert try { let _ = MultiChannel.new([0, 1, 2, 1])?; false } catch { ChannelMap.Error.DuplicateChannel { channel } => channel == 1, _ => ? }
+    assert try { let _ = StereoPair.adjacent(MAX_CHANNELS - 1)?; false } catch { ChannelMap.Error.OutOfRange { channel } => channel == MAX_CHANNELS, _ => ? }
+
+    let bank: ChannelMap = ChannelMap.contiguous(96, 32)?
+    assert bank.channel_count() == 32
+    assert bank.max_channel() == 127
+    assert bank.fits_device(128)
+    assert !bank.fits_device(127)
+    assert !bank.fits_device(0)
+    assert bank.contains(96)
+    assert bank.contains(127)
+    assert !bank.contains(95)
+}
+
+test "channel map construction preserves exact order and rejects duplicates or out-of-range channels" (seed: u64, mut t: std.Tape) {
+    let count: u64 = t.uint_span(0, 12)
+    let raw: Vec<u16> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let ch: u16 = t.uint_span(0, MAX_CHANNELS.to_u64() + 4).to_u16()
+        raw.push(ch)
+    }
+
+    let has_oob: bool = false
+    let has_dup: bool = false
+    for i in 0..count {
+        if raw[i] >= MAX_CHANNELS {
+            has_oob = true
+        }
+        for j in (i + 1)..count {
+            if raw[i] == raw[j] {
+                has_dup = true
+            }
+        }
+    }
+
+    let built: Option<ChannelMap> = try {
+        .Some(ChannelMap.from_channels(raw.clone())?)
+    } catch {
+        ChannelMap.Error.Empty => .None,
+        ChannelMap.Error.TooFewChannels { .. } => .None,
+        ChannelMap.Error.OutOfRange { .. } => .None,
+        ChannelMap.Error.DuplicateChannel { .. } => .None,
+    }
+
+    if count == 0 || has_oob || has_dup {
+        assert built is .None
+    } else {
+        match built {
+            .Some(map) => {
+                assert map.channel_count().to_u64() == count
+                assert map.max_channel() < MAX_CHANNELS
+                assert map.fits_device(MAX_CHANNELS)
+                match map {
+                    .Mono(m) => assert count == 1 && m.channel() == raw[0],
+                    .Stereo(s) => assert count == 2 && s.left() == raw[0] && s.right() == raw[1],
+                    .Multi(m) => {
+                        let got: [u16] = m.as_channels()
+                        assert got.len() == count
+                        for i in 0..count {
+                            assert got[i] == raw[i]
+                        }
+                    },
+                }
+                for i in 0..count {
+                    assert map.contains(raw[i])
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "contiguous channel maps match exact start, count, order, and device bounds" (seed: u64, mut t: std.Tape) {
+    let start: u16 = t.uint_span(0, MAX_CHANNELS.to_u64() + 8).to_u16()
+    let count: u16 = t.uint_span(0, 64).to_u16()
+    let valid: bool = count > 0 && start.to_u64() + count.to_u64() <= MAX_CHANNELS.to_u64()
+
+    let built: Option<ChannelMap> = try {
+        .Some(ChannelMap.contiguous(start, count)?)
+    } catch {
+        ChannelMap.Error.Empty => .None,
+        ChannelMap.Error.TooFewChannels { .. } => .None,
+        ChannelMap.Error.OutOfRange { .. } => .None,
+        ChannelMap.Error.DuplicateChannel { .. } => .None,
+    }
+
+    if !valid {
+        assert built is .None
+    } else {
+        match built {
+            .Some(map) => {
+                let last: u16 = (start.to_u64() + count.to_u64() - 1).to_u16()
+                assert map.channel_count() == count
+                assert map.max_channel() == last
+                assert map.contains(start)
+                assert map.contains(last)
+                assert map.fits_device(last + 1)
+                assert !map.fits_device(last)
+                match map {
+                    .Mono(m) => assert count == 1 && m.channel() == start,
+                    .Stereo(s) => assert count == 2 && s.left() == start && s.right() == start + 1,
+                    .Multi(m) => {
+                        let got: [u16] = m.as_channels()
+                        assert got.len() == count.to_u64()
+                        for i in 0..count.to_u64() {
+                            assert got[i] == (start.to_u64() + i).to_u16()
+                        }
+                    },
+                }
+            },
+            .None => assert false,
+        }
+    }
+}

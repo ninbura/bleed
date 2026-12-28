@@ -1,0 +1,5 @@
+Package {
+    name: "bleed.core"
+    src: "."
+    caps: []
+}

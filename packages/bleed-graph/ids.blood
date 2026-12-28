@@ -1,0 +1,25 @@
+namespace bleed.graph
+
+/// Dense arena index for a `Source`; `NonMaxU32` keeps `Option<SourceId>` at 4 bytes.
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct SourceId {
+    priv raw: std.NonMaxU32,
+}
+
+/// Dense arena index for a `Sink`; `NonMaxU32` keeps `Option<SinkId>` at 4 bytes.
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct SinkId {
+    priv raw: std.NonMaxU32,
+}
+
+/// Dense arena index for a `Vein`; `NonMaxU32` keeps `Option<VeinId>` at 4 bytes.
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct VeinId {
+    priv raw: std.NonMaxU32,
+}
+
+/// Dense arena index for a `VirtualDevice`; `NonMaxU32` keeps `Option<VirtualDeviceId>` at 4 bytes.
+@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)
+pub struct VirtualDeviceId {
+    priv raw: std.NonMaxU32,
+}
