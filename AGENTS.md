@@ -29,7 +29,7 @@ Use a separate `--db` per worktree so concurrent branches never contend on a Blo
 blood check
 blood lint
 blood test
-blood build
+blood build <entry>   # once an executable package exists
 ```
 
 ## Architecture and Blood invariants

@@ -1,0 +1,173 @@
+namespace bleed.graph
+
+@budget(max_heap_allocs: 0)
+priv fn check_direct_graph_queries_zero_alloc(
+    graph: Graph,
+    src_id: SourceId,
+    sink_id: SinkId,
+    vein_id: VeinId,
+) needs { std.r#test.Asserts } fails { Graph.Error } {
+    assert graph.source(src_id) is .Some
+    assert graph.sink(sink_id) is .Some
+    assert graph.vein(vein_id) is .Some
+    assert !graph.uses_virtual_device(vein_id)?
+    assert graph.active_virtual_device_count() == 0
+}
+
+test "typed arena IDs keep 4-byte optional niche layout and round-trip ordinals" {
+    assert std.mem.size_of<SourceId>() == 4
+    assert std.mem.size_of<Option<SourceId>>() == 4
+    assert std.mem.size_of<SinkId>() == 4
+    assert std.mem.size_of<Option<SinkId>>() == 4
+    assert std.mem.size_of<VeinId>() == 4
+    assert std.mem.size_of<Option<VeinId>>() == 4
+    assert std.mem.size_of<VirtualDeviceId>() == 4
+    assert std.mem.size_of<Option<VirtualDeviceId>>() == 4
+
+    let src_id: SourceId = std.arena.Ordinal.of(7)
+    let sink_id: SinkId = std.arena.Ordinal.of(13)
+    let vein_id: VeinId = std.arena.Ordinal.of(29)
+    let vdev_id: VirtualDeviceId = std.arena.Ordinal.of(3)
+    assert std.arena.Ordinal.index(src_id) == 7
+    assert std.arena.Ordinal.index(sink_id) == 13
+    assert std.arena.Ordinal.index(vein_id) == 29
+    assert std.arena.Ordinal.index(vdev_id) == 3
+}
+
+test "direct physical routes create zero virtual devices and enforce vein state transitions" {
+    let graph: Graph = Graph.new()
+    let stereo: bleed.core.ChannelMap = bleed.core.ChannelMap.contiguous(16, 2)?
+    let src_id: SourceId = graph.insert_source(.App { bundle_id: "org.example.browser" }, "Browser")
+    let sink_id: SinkId = graph.insert_sink(
+        .PhysicalOutput { device_uid: "interface-64ch-uid", channels: stereo },
+        "Studio Speakers",
+    )?
+    let vein_id: VeinId = graph.insert_vein(src_id, sink_id)?
+
+    assert graph.source_count() == 1
+    assert graph.sink_count() == 1
+    assert graph.vein_count() == 1
+    assert graph.virtual_device_count() == 0
+
+    graph.set_vein_state(vein_id, .Priming)?
+    graph.set_vein_state(vein_id, .Active)?
+    check_direct_graph_queries_zero_alloc(graph, src_id, sink_id, vein_id)?
+
+    assert try { graph.set_vein_state(vein_id, .Idle)?; false } catch {
+        Graph.Error.InvalidTransition { from, to } => from == .Active && to == .Idle,
+        _ => ?,
+    }
+
+    graph.set_vein_state(vein_id, .Draining)?
+    assert try { graph.set_vein_state(vein_id, .Priming)?; false } catch {
+        Graph.Error.InvalidTransition { from, to } => from == .Draining && to == .Priming,
+        _ => ?,
+    }
+
+    graph.set_vein_state(vein_id, .Idle)?
+    assert graph.vein(vein_id) is .Some(vein) && vein.state == .Idle
+}
+
+test "graph rejects dangling arena references for virtual devices, sources, sinks, and veins" {
+    let graph: Graph = Graph.new()
+    let missing_vdev: VirtualDeviceId = std.arena.Ordinal.of(0)
+    let missing_src: SourceId = std.arena.Ordinal.of(0)
+    let missing_sink: SinkId = std.arena.Ordinal.of(0)
+    let missing_vein: VeinId = std.arena.Ordinal.of(0)
+
+    assert try { let _ = graph.insert_sink(.Virtual { device: missing_vdev }, "Orphan")?; false } catch {
+        Graph.Error.UnknownVirtualDevice { id } => id == missing_vdev,
+        _ => ?,
+    }
+
+    assert try { let _ = graph.insert_vein(missing_src, missing_sink)?; false } catch {
+        Graph.Error.UnknownSource { id } => id == missing_src,
+        _ => ?,
+    }
+
+    let src_id: SourceId = graph.insert_source(.SystemAudio, "System")
+    assert try { let _ = graph.insert_vein(src_id, missing_sink)?; false } catch {
+        Graph.Error.UnknownSink { id } => id == missing_sink,
+        _ => ?,
+    }
+
+    assert try { let _ = graph.uses_virtual_device(missing_vein)?; false } catch {
+        Graph.Error.UnknownVein { id } => id == missing_vein,
+        _ => ?,
+    }
+}
+
+test "graph preserves referential integrity and conditional virtual device counts across random mutations" (seed: u64, mut t: std.Tape) {
+    let graph: Graph = Graph.new()
+    let stereo: bleed.core.ChannelMap = bleed.core.ChannelMap.contiguous(0, 2)?
+
+    let src_count: u64 = t.uint_span(1, 5)
+    for i in 0..src_count {
+        let _ = graph.insert_source(.App { bundle_id: "org.example.app.${i}" }, "App ${i}")
+    }
+
+    let vdev_count: u64 = t.uint_span(0, 3)
+    for i in 0..vdev_count {
+        let _ = graph.insert_virtual_device("Virtual Bus ${i}", stereo.clone())
+    }
+
+    let phys_sinks: u64 = t.uint_span(1, 4)
+    for i in 0..phys_sinks {
+        let _ = graph.insert_sink(
+            .PhysicalOutput { device_uid: "interface-uid-${i}", channels: stereo.clone() },
+            "Out ${i}",
+        )?
+    }
+    for i in 0..vdev_count {
+        let vdev_id: VirtualDeviceId = std.arena.Ordinal.of(i)
+        let _ = graph.insert_sink(.Virtual { device: vdev_id }, "Virtual Sink ${i}")?
+    }
+
+    let total_sinks: u64 = graph.sink_count()
+    let vein_count: u64 = t.uint_span(0, 10)
+    let expected_vdev_live: Vec<bool> = Vec.filled(vdev_count, false)
+
+    for _ in 0..vein_count {
+        let s_idx: u64 = t.pick(src_count)
+        let k_idx: u64 = t.pick(total_sinks)
+        let src_id: SourceId = std.arena.Ordinal.of(s_idx)
+        let sink_id: SinkId = std.arena.Ordinal.of(k_idx)
+        let vein_id: VeinId = graph.insert_vein(src_id, sink_id)?
+
+        let is_virt: bool = k_idx >= phys_sinks
+        assert graph.uses_virtual_device(vein_id)? == is_virt
+
+        let activate: bool = t.bool()
+        if activate {
+            graph.set_vein_state(vein_id, .Priming)?
+            if t.bool() {
+                graph.set_vein_state(vein_id, .Active)?
+            }
+            if is_virt {
+                expected_vdev_live[k_idx - phys_sinks] = true
+            }
+        }
+    }
+
+    let expected_active_vdevs: u64 = 0
+    for i in 0..vdev_count {
+        if expected_vdev_live[i] {
+            expected_active_vdevs += 1
+        }
+    }
+    assert graph.active_virtual_device_count() == expected_active_vdevs
+
+    let counted_from_sources: u64 = 0
+    for i in 0..src_count {
+        let src_id: SourceId = std.arena.Ordinal.of(i)
+        counted_from_sources += graph.veins_from(src_id).len()
+    }
+    assert counted_from_sources == graph.vein_count()
+
+    let counted_to_sinks: u64 = 0
+    for i in 0..total_sinks {
+        let sink_id: SinkId = std.arena.Ordinal.of(i)
+        counted_to_sinks += graph.veins_to(sink_id).len()
+    }
+    assert counted_to_sinks == graph.vein_count()
+}

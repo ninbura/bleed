@@ -1,0 +1,216 @@
+namespace bleed.core
+
+/// Exclusive upper bound on 0-based channel indices (`0..MAX_CHANNELS`).
+pub const MAX_CHANNELS: u16 = 512
+
+/// Single validated 0-based channel index (`< MAX_CHANNELS`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Mono {
+    priv channel: u16,
+}
+
+/// Pair of distinct validated 0-based channel indices (`left != right`, both `< MAX_CHANNELS`).
+@derive(Copy, Eq, Hash, Show)
+pub struct StereoPair {
+    priv left: u16,
+    priv right: u16,
+}
+
+/// Ordered list of 3..=MAX_CHANNELS distinct validated 0-based channel indices.
+@derive(Eq, Show)
+pub struct MultiChannel {
+    priv channels: Vec<u16>,
+}
+
+/// Canonical channel mapping for a route or device bank:
+/// 1 channel is `Mono`, 2 distinct channels is `Stereo`, and 3+ distinct channels is `Multi`.
+@derive(Eq, Show)
+pub enum ChannelMap {
+    Mono(Mono),
+    Stereo(StereoPair),
+    Multi(MultiChannel),
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelMap.Error {
+    Empty,
+    TooFewChannels { count: u64 },
+    OutOfRange { channel: u16 },
+    DuplicateChannel { channel: u16 },
+}
+
+pub fn Mono.new(channel: u16) -> Mono fails { ChannelMap.Error } {
+    if channel >= MAX_CHANNELS {
+        fail .OutOfRange { channel }
+    }
+    Mono { channel }
+}
+
+@inline
+pub fn Mono.channel(mono: Mono) -> u16 {
+    mono.channel
+}
+
+pub fn StereoPair.new(left: u16, right: u16) -> StereoPair fails { ChannelMap.Error } {
+    if left >= MAX_CHANNELS {
+        fail .OutOfRange { channel: left }
+    }
+    if right >= MAX_CHANNELS {
+        fail .OutOfRange { channel: right }
+    }
+    if left == right {
+        fail .DuplicateChannel { channel: left }
+    }
+    StereoPair { left, right }
+}
+
+/// Adjacent stereo pair `(left, left + 1)`.
+pub fn StereoPair.adjacent(left: u16) -> StereoPair fails { ChannelMap.Error } {
+    if left >= MAX_CHANNELS {
+        fail .OutOfRange { channel: left }
+    }
+    let right: u16 = left + 1
+    if right >= MAX_CHANNELS {
+        fail .OutOfRange { channel: right }
+    }
+    StereoPair { left, right }
+}
+
+@inline
+pub fn StereoPair.left(pair: StereoPair) -> u16 {
+    pair.left
+}
+
+@inline
+pub fn StereoPair.right(pair: StereoPair) -> u16 {
+    pair.right
+}
+
+pub fn MultiChannel.new(move channels: Vec<u16>) -> MultiChannel fails { ChannelMap.Error } {
+    let count: u64 = channels.len()
+    if count == 0 {
+        fail .Empty
+    }
+    if count < 3 {
+        fail .TooFewChannels { count }
+    }
+    let seen: [u64; 8] = [0; 8]
+    for i in 0..count {
+        let ch: u16 = channels[i]
+        if ch >= MAX_CHANNELS {
+            fail .OutOfRange { channel: ch }
+        }
+        let word: u64 = (ch >> 6).to_u64()
+        let bit: u64 = 1u64 << (ch & 63).to_u64()
+        if (seen[word] & bit) != 0 {
+            fail .DuplicateChannel { channel: ch }
+        }
+        seen[word] = seen[word] | bit
+    }
+    MultiChannel { channels }
+}
+
+/// Contiguous multi-channel bank `start .. start + count` (`count >= 3`).
+pub fn MultiChannel.contiguous(start: u16, count: u16) -> MultiChannel fails { ChannelMap.Error } {
+    if count == 0 {
+        fail .Empty
+    }
+    if count < 3 {
+        fail .TooFewChannels { count: count.to_u64() }
+    }
+    if start >= MAX_CHANNELS {
+        fail .OutOfRange { channel: start }
+    }
+    let end: u64 = start.to_u64() + count.to_u64()
+    if end > MAX_CHANNELS.to_u64() {
+        fail .OutOfRange { channel: MAX_CHANNELS }
+    }
+    let channels: Vec<u16> = Vec.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() {
+        channels.push((start.to_u64() + i).to_u16())
+    }
+    MultiChannel { channels }
+}
+
+@inline
+pub fn MultiChannel.len(multi: MultiChannel) -> u64 {
+    multi.channels.len()
+}
+
+@inline
+pub fn MultiChannel.as_channels(multi: MultiChannel) -> [u16] {
+    multi.channels.view_of()
+}
+
+/// Builds the canonical `ChannelMap` variant from an ordered list of distinct channels.
+pub fn ChannelMap.from_channels(move channels: Vec<u16>) -> ChannelMap fails { ChannelMap.Error } {
+    let count: u64 = channels.len()
+    if count == 0 {
+        fail .Empty
+    }
+    if count == 1 {
+        return .Mono(Mono.new(channels[0])?)
+    }
+    if count == 2 {
+        return .Stereo(StereoPair.new(channels[0], channels[1])?)
+    }
+    .Multi(MultiChannel.new(move channels)?)
+}
+
+/// Builds the canonical `ChannelMap` for the contiguous range `start .. start + count`.
+pub fn ChannelMap.contiguous(start: u16, count: u16) -> ChannelMap fails { ChannelMap.Error } {
+    if count == 0 {
+        fail .Empty
+    }
+    if count == 1 {
+        return .Mono(Mono.new(start)?)
+    }
+    if count == 2 {
+        return .Stereo(StereoPair.adjacent(start)?)
+    }
+    .Multi(MultiChannel.contiguous(start, count)?)
+}
+
+pub fn ChannelMap.channel_count(map: ChannelMap) -> u16 {
+    match map {
+        .Mono(_) => 1,
+        .Stereo(_) => 2,
+        .Multi(m) => m.channels.len().to_u16(),
+    }
+}
+
+pub fn ChannelMap.max_channel(map: ChannelMap) -> u16 {
+    match map {
+        .Mono(m) => m.channel,
+        .Stereo(s) => if s.left > s.right { s.left } else { s.right },
+        .Multi(m) => {
+            let best: u16 = m.channels[0]
+            for i in 1..m.channels.len() {
+                if m.channels[i] > best {
+                    best = m.channels[i]
+                }
+            }
+            best
+        },
+    }
+}
+
+/// Whether every mapped channel fits inside a device exposing `device_channels` channels.
+pub fn ChannelMap.fits_device(map: ChannelMap, device_channels: u16) -> bool {
+    map.max_channel() < device_channels
+}
+
+pub fn ChannelMap.contains(map: ChannelMap, channel: u16) -> bool {
+    match map {
+        .Mono(m) => m.channel == channel,
+        .Stereo(s) => s.left == channel || s.right == channel,
+        .Multi(m) => {
+            for i in 0..m.channels.len() {
+                if m.channels[i] == channel {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}

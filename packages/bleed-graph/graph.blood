@@ -1,0 +1,216 @@
+namespace bleed.graph
+
+@derive(Eq, Show)
+pub enum Source.Origin {
+    App { bundle_id: str },
+    SystemAudio,
+    PhysicalInput { device_uid: str, channels: bleed.core.ChannelMap },
+}
+
+@derive(Eq, Show)
+pub struct Source {
+    pub origin: Source.Origin,
+    pub label: str,
+}
+
+@derive(Eq, Show)
+pub struct VirtualDevice {
+    pub name: str,
+    pub channels: bleed.core.ChannelMap,
+}
+
+@derive(Eq, Show)
+pub enum Sink.Target {
+    PhysicalOutput { device_uid: str, channels: bleed.core.ChannelMap },
+    Virtual { device: VirtualDeviceId },
+}
+
+@derive(Eq, Show)
+pub struct Sink {
+    pub target: Sink.Target,
+    pub label: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vein {
+    pub source: SourceId,
+    pub sink: SinkId,
+    pub state: bleed.core.StreamState,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Graph.Error {
+    UnknownSource { id: SourceId },
+    UnknownSink { id: SinkId },
+    UnknownVein { id: VeinId },
+    UnknownVirtualDevice { id: VirtualDeviceId },
+    InvalidTransition { from: bleed.core.StreamState, to: bleed.core.StreamState },
+}
+
+/// Arena-backed audio routing graph with referential integrity across sources, sinks,
+/// veins, and conditional virtual devices.
+@derive(Eq)
+pub struct Graph {
+    priv sources: std.arena.Arena<SourceId, Source>,
+    priv sinks: std.arena.Arena<SinkId, Sink>,
+    priv veins: std.arena.Arena<VeinId, Vein>,
+    priv virtual_devices: std.arena.Arena<VirtualDeviceId, VirtualDevice>,
+}
+
+pub fn Graph.new() -> Graph {
+    Graph {
+        sources: std.arena.Arena.new<SourceId, Source>(),
+        sinks: std.arena.Arena.new<SinkId, Sink>(),
+        veins: std.arena.Arena.new<VeinId, Vein>(),
+        virtual_devices: std.arena.Arena.new<VirtualDeviceId, VirtualDevice>(),
+    }
+}
+
+@inline
+pub fn Graph.source_count(graph: Graph) -> u64 {
+    graph.sources.len()
+}
+
+@inline
+pub fn Graph.sink_count(graph: Graph) -> u64 {
+    graph.sinks.len()
+}
+
+@inline
+pub fn Graph.vein_count(graph: Graph) -> u64 {
+    graph.veins.len()
+}
+
+@inline
+pub fn Graph.virtual_device_count(graph: Graph) -> u64 {
+    graph.virtual_devices.len()
+}
+
+pub fn Graph.insert_source(mut graph: Graph, move origin: Source.Origin, move label: str) -> SourceId {
+    graph.sources.alloc(Source { origin, label })
+}
+
+pub fn Graph.insert_virtual_device(
+    mut graph: Graph,
+    move name: str,
+    move channels: bleed.core.ChannelMap,
+) -> VirtualDeviceId {
+    graph.virtual_devices.alloc(VirtualDevice { name, channels })
+}
+
+pub fn Graph.insert_sink(
+    mut graph: Graph,
+    move target: Sink.Target,
+    move label: str,
+) -> SinkId fails { Graph.Error } {
+    if target is .Virtual { device } {
+        if !graph.virtual_devices.contains(device) {
+            fail .UnknownVirtualDevice { id: device }
+        }
+    }
+    graph.sinks.alloc(Sink { target, label })
+}
+
+pub fn Graph.insert_vein(
+    mut graph: Graph,
+    source: SourceId,
+    sink: SinkId,
+) -> VeinId fails { Graph.Error } {
+    if !graph.sources.contains(source) {
+        fail .UnknownSource { id: source }
+    }
+    if !graph.sinks.contains(sink) {
+        fail .UnknownSink { id: sink }
+    }
+    graph.veins.alloc(Vein { source, sink, state: .Idle })
+}
+
+@inline
+pub fn Graph.source(graph: Graph, id: SourceId) -> Option<view Source> {
+    graph.sources.get_view(id)
+}
+
+@inline
+pub fn Graph.sink(graph: Graph, id: SinkId) -> Option<view Sink> {
+    graph.sinks.get_view(id)
+}
+
+@inline
+pub fn Graph.vein(graph: Graph, id: VeinId) -> Option<view Vein> {
+    graph.veins.get_view(id)
+}
+
+@inline
+pub fn Graph.virtual_device(graph: Graph, id: VirtualDeviceId) -> Option<view VirtualDevice> {
+    graph.virtual_devices.get_view(id)
+}
+
+/// Transitions a vein's `StreamState`, enforcing `StreamState.can_transition`.
+pub fn Graph.set_vein_state(
+    mut graph: Graph,
+    id: VeinId,
+    next: bleed.core.StreamState,
+) fails { Graph.Error } {
+    let .Some(current) = graph.veins.get_view(id) else {
+        fail .UnknownVein { id }
+    }
+    let from: bleed.core.StreamState = current.state
+    if !from.can_transition(next) {
+        fail .InvalidTransition { from, to: next }
+    }
+    graph.veins.update_at(id, { mut vein =>
+        vein.state = next
+    })
+}
+
+/// Whether `id` routes into a conditional virtual device rather than physical hardware.
+pub fn Graph.uses_virtual_device(graph: Graph, id: VeinId) -> bool fails { Graph.Error } {
+    let .Some(vein) = graph.veins.get_view(id) else {
+        fail .UnknownVein { id }
+    }
+    let sink: view Sink = graph.sinks.at_view(vein.sink)
+    sink.target is .Virtual
+}
+
+/// Control-plane query: count of distinct virtual devices targeted by at least one live vein.
+pub fn Graph.active_virtual_device_count(graph: Graph) -> u64 {
+    let seen: Vec<bool> = Vec.filled(graph.virtual_devices.len(), false)
+    let veins: [Vein] = graph.veins.values_view()
+    let active: u64 = 0
+    for i in 0..veins.len() {
+        let vein: view Vein = veins[i]
+        if vein.state.is_live() {
+            let sink: view Sink = graph.sinks.at_view(vein.sink)
+            if sink.target is .Virtual { device } {
+                let idx: u64 = std.arena.Ordinal.index(device)
+                if !seen[idx] {
+                    seen[idx] = true
+                    active += 1
+                }
+            }
+        }
+    }
+    active
+}
+
+pub fn Graph.veins_from(graph: Graph, source: SourceId) -> Vec<VeinId> {
+    let out: Vec<VeinId> = []
+    let veins: [Vein] = graph.veins.values_view()
+    for i in 0..veins.len() {
+        if veins[i].source == source {
+            out.push(std.arena.Ordinal.of(i))
+        }
+    }
+    out
+}
+
+pub fn Graph.veins_to(graph: Graph, sink: SinkId) -> Vec<VeinId> {
+    let out: Vec<VeinId> = []
+    let veins: [Vein] = graph.veins.values_view()
+    for i in 0..veins.len() {
+        if veins[i].sink == sink {
+            out.push(std.arena.Ordinal.of(i))
+        }
+    }
+    out
+}

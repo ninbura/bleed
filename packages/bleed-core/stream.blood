@@ -1,0 +1,61 @@
+namespace bleed.core
+
+/// Ring-buffer lifecycle state of an audio stream or vein.
+///
+/// Every transition into `Idle` resets and zeroes the ring buffer epoch, so `Priming` always
+/// starts from an empty buffer with zero stale samples. Leaving `Active` normally must pass
+/// through `Draining` (audible micro-fade) and complete into `Idle` before re-priming.
+/// User controls such as mute and gain are orthogonal to this lifecycle state.
+@derive(Copy, Eq, Hash, Show)
+pub enum StreamState {
+    Idle,
+    Priming,
+    Active,
+    Draining,
+    Faulted,
+}
+
+/// Whether this state may emit non-silent audio samples (including micro-fade draining).
+@inline
+pub fn StreamState.is_audible(state: StreamState) -> bool {
+    match state {
+        .Active | .Draining => true,
+        .Idle | .Priming | .Faulted => false,
+    }
+}
+
+/// Whether this state represents an attached running stream rather than `Idle` or `Faulted`.
+@inline
+pub fn StreamState.is_live(state: StreamState) -> bool {
+    match state {
+        .Priming | .Active | .Draining => true,
+        .Idle | .Faulted => false,
+    }
+}
+
+/// Valid strict state transitions (self-transitions return `false`).
+@inline
+pub fn StreamState.can_transition(from: StreamState, to: StreamState) -> bool {
+    match from {
+        .Idle => match to {
+            .Priming | .Faulted => true,
+            .Idle | .Active | .Draining => false,
+        },
+        .Priming => match to {
+            .Active | .Idle | .Faulted => true,
+            .Priming | .Draining => false,
+        },
+        .Active => match to {
+            .Draining | .Faulted => true,
+            .Idle | .Priming | .Active => false,
+        },
+        .Draining => match to {
+            .Idle | .Faulted => true,
+            .Priming | .Active | .Draining => false,
+        },
+        .Faulted => match to {
+            .Idle => true,
+            .Priming | .Active | .Draining | .Faulted => false,
+        },
+    }
+}
