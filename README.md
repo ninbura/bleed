@@ -2,7 +2,7 @@
 
 Low-latency macOS audio router and on-demand virtual device patchbay written in [Blood](https://blood-lang.org).
 
-Targets macOS 14.2+ (Apple Silicon).
+Targets macOS 15+ (Apple Silicon).
 
 ## Goals
 
