@@ -1,0 +1,170 @@
+namespace bleed.core
+
+@budget(max_heap_allocs: 0)
+priv fn run_mixer_hot_path_zero_alloc(
+    src: [f32],
+    src_map: ChannelMap,
+    dst_map: ChannelMap,
+    plane_src: [f32],
+    mut plane_dst: [f32],
+    mut dst: [f32],
+) -> bool {
+    try {
+        clear_samples(mut dst)
+        let n1: u32 = route_interleaved_into(src, 2u16, dst_map, 8u16, 0.5f32, mut dst)?
+        let n2: u32 = mix_interleaved_into(src, 2u16, dst_map, 8u16, 0.5f32, mut dst)?
+        let n3: u32 = mix_mapped_interleaved_into(src, 2u16, src_map, dst_map, 8u16, 0.25f32, mut dst)?
+        let n4: u32 = mix_plane_into(plane_src, 0.5f32, mut plane_dst)?
+        n1 == 4u32 && n2 == 4u32 && n3 == 4u32 && n4 == 4u32
+    } catch {
+        MixError.InvalidChannels { .. } => false,
+        MixError.MapExceedsDevice { .. } => false,
+        MixError.InvalidGain => false,
+    }
+}
+
+test "mixer validates channel counts, device bounds, and gain" {
+    let src: [f32; 4] = [0.5f32, -0.5f32, 0.25f32, -0.25f32]
+    let dst: [f32; 16] = [1.0f32; 16]
+    let pair: ChannelMap = ChannelMap.contiguous(6u16, 2u16)?
+
+    assert try { let _ = route_interleaved_into(src, 0u16, pair, 8u16, 1.0f32, mut dst)?; false } catch { MixError.InvalidChannels { channels: 0 } => true, _ => ? }
+    assert try { let _ = route_interleaved_into(src, 2u16, pair, 0u16, 1.0f32, mut dst)?; false } catch { MixError.InvalidChannels { channels: 0 } => true, _ => ? }
+    assert try { let _ = route_interleaved_into(src, 2u16, pair, 7u16, 1.0f32, mut dst)?; false } catch { MixError.MapExceedsDevice { max_channel: 7, device_channels: 7 } => true, _ => ? }
+    assert try { let _ = route_interleaved_into(src, 2u16, pair, 8u16, -0.5f32, mut dst)?; false } catch { MixError.InvalidGain => true, _ => ? }
+    assert try { let _ = route_interleaved_into(src, 2u16, pair, 8u16, std.f32.NAN, mut dst)?; false } catch { MixError.InvalidGain => true, _ => ? }
+    assert try { let _ = mix_plane_into(src, -1.0f32, mut dst)?; false } catch { MixError.InvalidGain => true, _ => ? }
+}
+
+test "mixer routes stereo, mono upmix, mono fold-down, mapped banks, and zeroes all unmapped channels with zero allocs" {
+    let stereo_src: [f32; 8] = [0.4f32, -0.8f32, 0.2f32, -0.4f32, 0.6f32, -0.2f32, 0.8f32, -0.6f32]
+    let dst_pair: ChannelMap = ChannelMap.contiguous(4u16, 2u16)?
+    let src_pair: ChannelMap = ChannelMap.contiguous(0u16, 2u16)?
+    let dst: [f32; 32] = [99.0f32; 32]
+    let plane_src: [f32; 4] = [0.2f32, 0.4f32, 0.6f32, 0.8f32]
+    let plane_dst: [f32; 4] = [0.0f32; 4]
+
+    // Verify zero heap allocations across every mixer entry point.
+    assert run_mixer_hot_path_zero_alloc(
+        stereo_src,
+        src_pair,
+        dst_pair,
+        plane_src,
+        mut plane_dst,
+        mut dst,
+    )
+    // Total gain applied to channels 4 and 5 was 0.5 + 0.5 + 0.25 = 1.25; all other channels 0.0.
+    for f in 0..4u64 {
+        for c in 0..8u64 {
+            let v: f32 = dst[f * 8u64 + c]
+            if c == 4u64 {
+                assert (v - stereo_src[f * 2u64] * 1.25f32).abs() < 0.0001f32
+            } else if c == 5u64 {
+                assert (v - stereo_src[f * 2u64 + 1u64] * 1.25f32).abs() < 0.0001f32
+            } else {
+                assert v == 0.0f32
+            }
+        }
+    }
+    for i in 0..4u64 {
+        assert (plane_dst[i] - plane_src[i] * 0.5f32).abs() < 0.0001f32
+    }
+
+    // Mono upmix into 4-channel bank on an 8-channel device.
+    let mono_src: [f32; 2] = [0.5f32, -0.25f32]
+    let bank4: ChannelMap = ChannelMap.contiguous(2u16, 4u16)?
+    let out_bank: [f32; 16] = [1.0f32; 16]
+    assert route_interleaved_into(mono_src, 1u16, bank4, 8u16, 0.5f32, mut out_bank)? == 2u32
+    for f in 0..2u64 {
+        for c in 0..8u64 {
+            let expected: f32 = if c >= 2u64 && c <= 5u64 { mono_src[f] * 0.5f32 } else { 0.0f32 }
+            assert (out_bank[f * 8u64 + c] - expected).abs() < 0.0001f32
+        }
+    }
+
+    // Stereo fold-down into mono channel 3 on an 8-channel device.
+    let mono_ch3: ChannelMap = ChannelMap.contiguous(3u16, 1u16)?
+    let out_mono: [f32; 32] = [1.0f32; 32]
+    assert route_interleaved_into(stereo_src, 2u16, mono_ch3, 8u16, 1.0f32, mut out_mono)? == 4u32
+    for f in 0..4u64 {
+        let avg: f32 = (stereo_src[f * 2u64] + stereo_src[f * 2u64 + 1u64]) * 0.5f32
+        for c in 0..8u64 {
+            let expected: f32 = if c == 3u64 { avg } else { 0.0f32 }
+            assert (out_mono[f * 8u64 + c] - expected).abs() < 0.0001f32
+        }
+    }
+
+    // Non-finite input samples sanitize to 0.0 rather than poisoning output.
+    let bad_src: [f32; 2] = [std.f32.NAN, std.f32.INFINITY]
+    let out_clean: [f32; 8] = [1.0f32; 8]
+    assert route_interleaved_into(bad_src, 2u16, dst_pair, 8u16, 1.0f32, mut out_clean)? == 1u32
+    for i in 0..8u64 {
+        assert out_clean[i] == 0.0f32
+    }
+}
+
+test "channel-map routing keeps unmapped channels strictly silent and sums fan-in linearly" (seed: u64, mut t: std.Tape) {
+    let dst_channels: u16 = t.uint_span(2u64, 16u64).to_u16()
+    let frames: u64 = t.uint_span(1u64, 8u64)
+
+    // Pick two independent contiguous channel maps within dst_channels.
+    let count_a: u16 = t.uint_span(1u64, dst_channels.to_u64()).to_u16()
+    let start_a: u16 = t.uint_span(0u64, (dst_channels - count_a).to_u64()).to_u16()
+    let map_a: ChannelMap = ChannelMap.contiguous(start_a, count_a)?
+
+    let count_b: u16 = t.uint_span(1u64, dst_channels.to_u64()).to_u16()
+    let start_b: u16 = t.uint_span(0u64, (dst_channels - count_b).to_u64()).to_u16()
+    let map_b: ChannelMap = ChannelMap.contiguous(start_b, count_b)?
+
+    let gain_a: f32 = t.uint_span(0u64, 20u64).to_f32() * 0.1f32
+    let gain_b: f32 = t.uint_span(0u64, 20u64).to_f32() * 0.1f32
+
+    let src_a: Vec<f32> = Vec.with_capacity(frames * count_a.to_u64())
+    for i in 0..(frames * count_a.to_u64()) {
+        src_a.push(((i % 7u64).to_f32() - 3.0f32) * 0.1f32)
+    }
+    let src_b: Vec<f32> = Vec.with_capacity(frames * count_b.to_u64())
+    for i in 0..(frames * count_b.to_u64()) {
+        src_b.push(((i % 5u64).to_f32() - 2.0f32) * 0.1f32)
+    }
+
+    let dst: Vec<f32> = Vec.filled(frames * dst_channels.to_u64(), 42.0f32)
+    let r_a: u32 = route_interleaved_into(
+        src_a.view_of(),
+        count_a,
+        map_a,
+        dst_channels,
+        gain_a,
+        mut dst.items.slice_mut(0u64, dst.len()),
+    )?
+    let r_b: u32 = mix_interleaved_into(
+        src_b.view_of(),
+        count_b,
+        map_b,
+        dst_channels,
+        gain_b,
+        mut dst.items.slice_mut(0u64, dst.len()),
+    )?
+    assert r_a.to_u64() == frames
+    assert r_b.to_u64() == frames
+
+    for f in 0..frames {
+        for c in 0..dst_channels {
+            let expected: f32 = 0.0f32
+            if c >= start_a && c < start_a + count_a {
+                let ka: u64 = (c - start_a).to_u64()
+                expected = expected + src_a[f * count_a.to_u64() + ka] * gain_a
+            }
+            if c >= start_b && c < start_b + count_b {
+                let kb: u64 = (c - start_b).to_u64()
+                expected = expected + src_b[f * count_b.to_u64() + kb] * gain_b
+            }
+            let got: f32 = dst[f * dst_channels.to_u64() + c.to_u64()]
+            if !map_a.contains(c) && !map_b.contains(c) {
+                assert got == 0.0f32
+            } else {
+                assert (got - expected).abs() < 0.0001f32
+            }
+        }
+    }
+}

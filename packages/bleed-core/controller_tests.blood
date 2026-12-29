@@ -1,0 +1,1409 @@
+namespace bleed.core
+
+@budget(max_heap_allocs: 0)
+priv fn run_controller_cycle_zero_alloc(
+    mut ctrl: StreamController,
+    ring: AudioRing,
+    loud_block: [f32],
+    silent_block: [f32],
+    mut out: [f32],
+) -> bool {
+    try {
+        // Idle -> Priming -> Active in one block.
+        let _ = ring.push_interleaved(loud_block)
+        let r1: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+        if !(r1.state is .Active) {
+            return false
+        }
+        // Mute & unmute ramp with zero allocs.
+        ctrl.mute()
+        let _ = ring.push_interleaved(loud_block)
+        let _ = ctrl.render_interleaved_into(ring, mut out)?
+        ctrl.unmute()
+        ctrl.set_gain(0.5f32)?
+        let _ = ring.push_interleaved(loud_block)
+        let _ = ctrl.render_interleaved_into(ring, mut out)?
+
+        // Silence hold -> Draining -> Idle + flush.
+        let _ = ring.push_interleaved(silent_block)
+        let r_drain: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+        if !(r_drain.state is .Idle) {
+            return false
+        }
+
+        // Fault + recover cycle.
+        let _ = ctrl.fault(ring)
+        let r_fault: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+        if !(r_fault.state is .Faulted) {
+            return false
+        }
+        let rec: Option<AudioRing.FlushReport> = ctrl.recover(ring)
+        rec is .Some && (ctrl.state() is .Idle)
+    } catch {
+        StreamController.Error.InvalidChannels { .. } => false,
+        StreamController.Error.ChannelMismatch { .. } => false,
+        StreamController.Error.InvalidPrimingFrames { .. } => false,
+        StreamController.Error.InvalidFadeFrames { .. } => false,
+        StreamController.Error.InvalidSilenceThreshold => false,
+        StreamController.Error.InvalidIdleHoldFrames => false,
+        StreamController.Error.InvalidPrimeTimeoutFrames => false,
+        StreamController.Error.InvalidGain => false,
+    }
+}
+
+test "stream controller rejects invalid config, gain, and channel mismatches while zeroing output on mismatch" {
+    assert try { let _ = StreamController.new(0u16, 256u32, StreamConfig {})?; false } catch { StreamController.Error.InvalidChannels { .. } => true, _ => ? }
+    assert try { let _ = StreamController.new(2u16, 64u32, StreamConfig { priming_frames: 128u32 })?; false } catch { StreamController.Error.InvalidPrimingFrames { .. } => true, _ => ? }
+    assert try { let _ = StreamController.new(2u16, 256u32, StreamConfig { priming_frames: 0u32 })?; false } catch { StreamController.Error.InvalidPrimingFrames { .. } => true, _ => ? }
+    assert try { let _ = StreamController.new(2u16, 256u32, StreamConfig { fade_frames: 0u32 })?; false } catch { StreamController.Error.InvalidFadeFrames { .. } => true, _ => ? }
+    assert try { let _ = StreamController.new(2u16, 256u32, StreamConfig { fade_frames: MAX_FADE_FRAMES + 1u32 })?; false } catch { StreamController.Error.InvalidFadeFrames { .. } => true, _ => ? }
+    assert try { let _ = StreamController.new(2u16, 256u32, StreamConfig { silence_threshold: -0.1f32 })?; false } catch { StreamController.Error.InvalidSilenceThreshold => true, _ => ? }
+    assert try { let _ = StreamController.new(2u16, 256u32, StreamConfig { silence_threshold: std.f32.NAN })?; false } catch { StreamController.Error.InvalidSilenceThreshold => true, _ => ? }
+    assert try { let _ = StreamController.new(2u16, 256u32, StreamConfig { idle_hold_frames: 0u32 })?; false } catch { StreamController.Error.InvalidIdleHoldFrames => true, _ => ? }
+    assert try { let _ = StreamController.new(2u16, 256u32, StreamConfig { prime_timeout_frames: 0u32 })?; false } catch { StreamController.Error.InvalidPrimeTimeoutFrames => true, _ => ? }
+
+    let ctrl: StreamController = StreamController.new(2u16, 256u32, StreamConfig {})?
+    assert try { ctrl.set_gain(-1.0f32)?; false } catch { StreamController.Error.InvalidGain => true, _ => ? }
+    assert try { ctrl.set_gain(std.f32.INFINITY)?; false } catch { StreamController.Error.InvalidGain => true, _ => ? }
+
+    let wrong_ring: AudioRing = AudioRing.new(256u32, 1u16)?
+    let out: [f32; 8] = [0.9f32; 8]
+    assert try { let _ = ctrl.render_interleaved_into(wrong_ring, mut out)?; false } catch { StreamController.Error.ChannelMismatch { expected: 2, actual: 1 } => true, _ => ? }
+    for i in 0..8 {
+        assert out[i] == 0.0f32
+    }
+}
+
+test "stream controller starts in one quantum, micro-fades edges without DC clicks, and never emits stale burst samples" {
+    let ring: AudioRing = AudioRing.new(512u32, 2u16)?
+    let cfg: StreamConfig = StreamConfig {
+        priming_frames: 128u32,
+        fade_frames: 32u32,
+        silence_threshold: 0.0001f32,
+        idle_hold_frames: 64u32,
+        prime_timeout_frames: 256u32,
+    }
+    let ctrl: StreamController = StreamController.new(2u16, ring.capacity_frames(), cfg)?
+
+    // Push burst A (amplitude 0.25) with 128 frames to activate, then queue 128 extra tail frames.
+    let burst_a: Vec<f32> = Vec.filled(256u64, 0.25f32)
+    assert ring.push_interleaved(burst_a.view_of()) is .Written { frames: 128, dropped: 0 }
+
+    let out: Vec<f32> = Vec.filled(256u64, 0.0f32)
+    let r1: StreamController.Report = ctrl.render_interleaved_into(
+        ring,
+        mut out.items.slice_mut(0u64, out.len()),
+    )?
+    // Immediate single-quantum activation: Idle -> Priming -> Active on first tick.
+    assert r1.state is .Active
+    assert r1.audible_frames == 128u32
+
+    // Check smooth fade-in delta on channel 0: max step <= 0.25 / 32 + eps.
+    let max_step: f32 = (0.25f32 / 32.0f32) + 0.0001f32
+    assert out[0].abs() <= max_step
+    for f in 1..128u64 {
+        let delta: f32 = (out[f * 2u64] - out[(f - 1u64) * 2u64]).abs()
+        assert delta <= max_step
+    }
+    assert (out[127u64 * 2u64] - 0.25f32).abs() < 0.0001f32
+
+    // Queue 128 more frames of burst A, then request stop so 96 tail frames must be flushed.
+    assert ring.push_interleaved(burst_a.view_of()) is .Written { frames: 128, dropped: 0 }
+    ctrl.request_stop()
+    let prev_last: f32 = out[127u64 * 2u64]
+    let r2: StreamController.Report = ctrl.render_interleaved_into(
+        ring,
+        mut out.items.slice_mut(0u64, out.len()),
+    )?
+    assert r2.state is .Idle
+    assert r2.epoch == 1u32
+    assert r2.flushed_frames == 96u32
+    assert ring.is_empty()
+
+    // Check smooth fade-out delta and exact silence after frame 32.
+    assert (out[0] - prev_last).abs() <= max_step
+    for f in 1..32u64 {
+        let delta: f32 = (out[f * 2u64] - out[(f - 1u64) * 2u64]).abs()
+        assert delta <= max_step
+    }
+    for f in 32..128u64 {
+        assert out[f * 2u64] == 0.0f32
+        assert out[f * 2u64 + 1u64] == 0.0f32
+    }
+
+    // Audio queued or left in-flight while stopped must be flushed on resume(ring).
+    let stopped_junk: Vec<f32> = Vec.filled(64u64, 0.25f32)
+    assert ring.push_interleaved(stopped_junk.view_of()) is .Written { frames: 32, dropped: 0 }
+    let inflight: AudioRing.WriteBatch = ring.begin_write(16u32)
+    let resumed: Option<AudioRing.FlushReport> = ctrl.resume(ring)
+    assert resumed is .Some
+    assert !ring.commit_write(inflight)
+    assert ring.is_empty()
+
+    // Push burst B (negative amplitude -0.75) — zero positive burst A samples may appear.
+    let burst_b: Vec<f32> = Vec.filled(256u64, -0.75f32)
+    assert ring.push_interleaved(burst_b.view_of()) is .Written { frames: 128, dropped: 0 }
+    let r3: StreamController.Report = ctrl.render_interleaved_into(
+        ring,
+        mut out.items.slice_mut(0u64, out.len()),
+    )?
+    assert r3.state is .Active
+    for i in 0..out.len() {
+        assert out[i] <= 0.0f32
+    }
+    assert (out[127u64 * 2u64] - (-0.75f32)).abs() < 0.0001f32
+}
+
+test "stream controller micro-fades underrun and recovery without DC clicks" {
+    let ring: AudioRing = AudioRing.new(256u32, 1u16)?
+    let cfg: StreamConfig = StreamConfig {
+        priming_frames: 64u32,
+        fade_frames: 16u32,
+        silence_threshold: 0.0001f32,
+        idle_hold_frames: 64u32,
+        prime_timeout_frames: 128u32,
+    }
+    let ctrl: StreamController = StreamController.new(1u16, ring.capacity_frames(), cfg)?
+    let sig64: [f32; 64] = [0.5f32; 64]
+    let out: [f32; 64] = [0.0f32; 64]
+    let max_step: f32 = (0.5f32 / 16.0f32) + 0.0001f32
+
+    // Render 64 frames to reach full steady-state 0.5.
+    assert ring.push_interleaved(sig64) is .Written { frames: 64, dropped: 0 }
+    let r1: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert r1.state is .Active
+    assert (out[63] - 0.5f32).abs() < 0.0001f32
+
+    // Push only 32 frames, forcing a 32-frame underrun inside a 64-frame render.
+    let sig32: [f32; 32] = [0.5f32; 32]
+    assert ring.push_interleaved(sig32) is .Written { frames: 32, dropped: 0 }
+    let prev: f32 = out[63]
+    let r2: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert r2.state is .Active
+    assert r2.underrun_frames == 32u32
+    // Frames 0..32 audio + frames 32..47 fade down (15 non-zero steps), frame 47 reaches 0.0.
+    assert r2.audible_frames == 47u32
+    assert (out[0] - prev).abs() <= max_step
+    for i in 1..64u64 {
+        assert (out[i] - out[i - 1u64]).abs() <= max_step
+    }
+    // After 16 fade frames (indices 32..48), output is strictly silent.
+    for i in 47..64u64 {
+        assert out[i] == 0.0f32
+    }
+
+    // Data returns before idle_hold_frames expires: must smoothly ramp back up from 0.0 to 0.5.
+    assert ring.push_interleaved(sig64) is .Written { frames: 64, dropped: 0 }
+    let r3: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert r3.state is .Active
+    assert r3.underrun_frames == 0u32
+    assert out[0].abs() <= max_step
+    for i in 1..64u64 {
+        assert (out[i] - out[i - 1u64]).abs() <= max_step
+    }
+    assert (out[63] - 0.5f32).abs() < 0.0001f32
+}
+
+test "automatic silence-hold preserves a fresh onset queued right after silence" {
+    let ring: AudioRing = AudioRing.new(1024u32, 1u16)?
+    let cfg: StreamConfig = StreamConfig {
+        priming_frames: 64u32,
+        fade_frames: 16u32,
+        silence_threshold: 0.0001f32,
+        idle_hold_frames: 64u32,
+        prime_timeout_frames: 256u32,
+    }
+    let ctrl: StreamController = StreamController.new(1u16, ring.capacity_frames(), cfg)?
+    let out: [f32; 64] = [0.0f32; 64]
+
+    // Activate on 64 frames of 0.4, then queue 64 silent frames + 128 frames of fresh onset -0.6.
+    let first: [f32; 64] = [0.4f32; 64]
+    let silence: [f32; 64] = [0.0f32; 64]
+    let onset: [f32; 128] = [-0.6f32; 128]
+    assert ring.push_interleaved(first) is .Written { frames: 64, dropped: 0 }
+    let r1: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert r1.state is .Active
+
+    assert ring.push_interleaved(silence) is .Written { frames: 64, dropped: 0 }
+    assert ring.push_interleaved(onset) is .Written { frames: 128, dropped: 0 }
+
+    // Render across the 64 silent frames: hits idle_hold_frames, transitions through Draining to
+    // Idle WITHOUT chirping or flushing any of the 128 fresh onset frames.
+    let r2: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert r2.state is .Idle
+    for i in 0..64u64 {
+        assert out[i] == 0.0f32
+    }
+    assert ring.available_frames() == 128u32
+
+    // Next two renders play ALL 128 onset frames in full (zero trimming after IdleHold!).
+    let r3: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert r3.state is .Active
+    assert r3.flushed_frames == 0u32
+    assert ring.available_frames() == 64u32
+    assert (out[63] - (-0.6f32)).abs() < 0.0001f32
+    let r4: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert r4.state is .Active
+    assert r4.underrun_frames == 0u32
+    assert (out[63] - (-0.6f32)).abs() < 0.0001f32
+}
+
+test "stream controller trims excess priming backlog, respects render size, mutes cleanly while idle, and preserves stop mode on recover" {
+    // 1. Late consumer start trims stale backlog down to priming target.
+    let big_ring: AudioRing = AudioRing.new(1024u32, 1u16)?
+    let cfg: StreamConfig = StreamConfig {
+        priming_frames: 64u32,
+        fade_frames: 16u32,
+        silence_threshold: 0.0001f32,
+        idle_hold_frames: 64u32,
+        prime_timeout_frames: 256u32,
+    }
+    let ctrl: StreamController = StreamController.new(1u16, big_ring.capacity_frames(), cfg)?
+    let old_part: Vec<f32> = Vec.filled(960u64, 0.25f32)
+    let newest_part: Vec<f32> = Vec.filled(64u64, 0.75f32)
+    assert big_ring.push_interleaved(old_part.view_of()) is .Written { frames: 960, dropped: 0 }
+    assert big_ring.push_interleaved(newest_part.view_of()) is .Written { frames: 64, dropped: 0 }
+
+    let out64: [f32; 64] = [0.0f32; 64]
+    let r_trim: StreamController.Report = ctrl.render_interleaved_into(big_ring, mut out64)?
+    assert r_trim.state is .Active
+    assert r_trim.flushed_frames == 960u32
+    assert big_ring.is_empty()
+    assert (out64[63] - 0.75f32).abs() < 0.0001f32
+
+    // 2. Render quantum larger than config.priming_frames waits for render size so tick 1 never underruns.
+    let ring2: AudioRing = AudioRing.new(512u32, 1u16)?
+    let cfg_big: StreamConfig = StreamConfig { prime_timeout_frames: 512u32, ..cfg }
+    let ctrl2: StreamController = StreamController.new(1u16, ring2.capacity_frames(), cfg_big)?
+    let chunk128: [f32; 128] = [0.5f32; 128]
+    assert ring2.push_interleaved(chunk128) is .Written { frames: 128, dropped: 0 }
+    let out256: [f32; 256] = [0.0f32; 256]
+    let r_wait: StreamController.Report = ctrl2.render_interleaved_into(ring2, mut out256)?
+    assert r_wait.state is .Priming
+    assert r_wait.underrun_frames == 0u32
+    assert ring2.push_interleaved(chunk128) is .Written { frames: 128, dropped: 0 }
+    let r_go: StreamController.Report = ctrl2.render_interleaved_into(ring2, mut out256)?
+    assert r_go.state is .Active
+    assert r_go.underrun_frames == 0u32
+
+    // 3. Muting while idle leaks zero samples when playback activates.
+    let ring3: AudioRing = AudioRing.new(256u32, 1u16)?
+    let ctrl3: StreamController = StreamController.new(1u16, ring3.capacity_frames(), cfg)?
+    ctrl3.mute()
+    assert ring3.push_interleaved(chunk128) is .Written { frames: 128, dropped: 0 }
+    let r_muted: StreamController.Report = ctrl3.render_interleaved_into(ring3, mut out64)?
+    assert r_muted.state is .Active
+    for i in 0..64u64 {
+        assert out64[i] == 0.0f32
+    }
+
+    // 4. recover() preserves a prior request_stop().
+    ctrl3.request_stop()
+    let _ = ctrl3.fault(ring3)
+    assert ctrl3.state() is .Faulted
+    assert ctrl3.recover(ring3) is .Some
+    assert ctrl3.state() is .Idle
+    assert ctrl3.is_stopping()
+}
+
+test "mid-block onset, default 1024-frame prime timeout, and stop during idle-hold drain behave cleanly" {
+    // 1. Mid-block onset (28 silent + 100 attack +0.5, then -0.5 block) must not lose the attack.
+    let ring: AudioRing = AudioRing.new(512u32, 1u16)?
+    let ctrl: StreamController = StreamController.new(1u16, ring.capacity_frames(), StreamConfig {})?
+    let block1: Vec<f32> = Vec.with_capacity(128u64)
+    for i in 0..128u64 {
+        block1.push(if i < 28u64 { 0.0f32 } else { 0.5f32 })
+    }
+    let block2: Vec<f32> = Vec.filled(128u64, -0.5f32)
+    assert ring.push_interleaved(block1.view_of()) is .Written { frames: 128, dropped: 0 }
+    let out128: Vec<f32> = Vec.filled(128u64, 0.0f32)
+    let r1: StreamController.Report = ctrl.render_interleaved_into(
+        ring,
+        mut out128.items.slice_mut(0u64, out128.len()),
+    )?
+    assert r1.state is .Active
+    assert r1.flushed_frames == 0u32
+    // Attack frames 28..128 are heard in the very first render (not discarded!).
+    assert (out128[127] - 0.5f32).abs() < 0.0001f32
+
+    // 2. Two-block mid-block onset while waiting in Priming does not trim live attack frames.
+    let ring_wait: AudioRing = AudioRing.new(512u32, 1u16)?
+    let ctrl_wait: StreamController = StreamController.new(1u16, ring_wait.capacity_frames(), StreamConfig {})?
+    let partial: Vec<f32> = Vec.with_capacity(68u64)
+    for i in 0..68u64 {
+        partial.push(if i < 28u64 { 0.0f32 } else { 0.5f32 })
+    }
+    assert ring_wait.push_interleaved(partial.view_of()) is .Written { frames: 68, dropped: 0 }
+    let rw1: StreamController.Report = ctrl_wait.render_interleaved_into(
+        ring_wait,
+        mut out128.items.slice_mut(0u64, out128.len()),
+    )?
+    assert rw1.state is .Priming
+    assert ring_wait.available_frames() == 40u32
+    assert ring_wait.push_interleaved(block2.view_of()) is .Written { frames: 128, dropped: 0 }
+    let rw2: StreamController.Report = ctrl_wait.render_interleaved_into(
+        ring_wait,
+        mut out128.items.slice_mut(0u64, out128.len()),
+    )?
+    assert rw2.state is .Active
+    assert rw2.flushed_frames == 0u32
+    // First 40 frames of output are the +0.5 attack frames (positive), followed by -0.5.
+    assert out128[31] > 0.4f32
+    assert (out128[127] - (-0.5f32)).abs() < 0.0001f32
+
+    // 3. Default StreamConfig with 1024-frame render fed by 480-frame producer blocks primes
+    //    without timing out on tick 1.
+    let ring1k: AudioRing = AudioRing.new(2048u32, 1u16)?
+    let ctrl1k: StreamController = StreamController.new(1u16, ring1k.capacity_frames(), StreamConfig {})?
+    let prod480: Vec<f32> = Vec.filled(480u64, 0.5f32)
+    let out1024: Vec<f32> = Vec.filled(1024u64, 0.0f32)
+    assert ring1k.push_interleaved(prod480.view_of()) is .Written { frames: 480, dropped: 0 }
+    let t1: StreamController.Report = ctrl1k.render_interleaved_into(
+        ring1k,
+        mut out1024.items.slice_mut(0u64, out1024.len()),
+    )?
+    assert t1.state is .Priming
+    assert t1.flushed_frames == 0u32
+    assert ring1k.push_interleaved(prod480.view_of()) is .Written { frames: 480, dropped: 0 }
+    assert ring1k.push_interleaved(prod480.view_of()) is .Written { frames: 480, dropped: 0 }
+    let t2: StreamController.Report = ctrl1k.render_interleaved_into(
+        ring1k,
+        mut out1024.items.slice_mut(0u64, out1024.len()),
+    )?
+    assert t2.state is .Active
+    assert t2.underrun_frames == 0u32
+
+    // 4. Explicit request_stop() during a partial IdleHold drain upgrades to StoppedIdleHold:
+    //    never emits stopped-window samples during the remaining fade AND flushes on Idle.
+    let ring_st: AudioRing = AudioRing.new(32u32, 1u16)?
+    let cfg_st: StreamConfig = StreamConfig {
+        priming_frames: 4u32,
+        fade_frames: 8u32,
+        silence_threshold: 0.001f32,
+        idle_hold_frames: 2u32,
+        prime_timeout_frames: 16u32,
+    }
+    let ctrl_st: StreamController = StreamController.new(1u16, ring_st.capacity_frames(), cfg_st)?
+    let sig4: [f32; 4] = [0.5f32; 4]
+    let out4: [f32; 4] = [0.0f32; 4]
+    assert ring_st.push_interleaved(sig4) is .Written { frames: 4, dropped: 0 }
+    assert ctrl_st.render_interleaved_into(ring_st, mut out4)?.state is .Active
+    let d1: StreamController.Report = ctrl_st.render_interleaved_into(ring_st, mut out4)?
+    assert d1.state is .Draining
+    // Stop, queue opposite-polarity (-0.9) stopped-window audio, then resume mid-drain.
+    ctrl_st.request_stop()
+    let stale_q: [f32; 16] = [-0.9f32; 16]
+    assert ring_st.push_interleaved(stale_q) is .Written { frames: 16, dropped: 0 }
+    let _ = ctrl_st.resume(ring_st)
+    let d2: StreamController.Report = ctrl_st.render_interleaved_into(ring_st, mut out4)?
+    assert d2.state is .Draining
+    // Remaining fade must use held +0.5 last_frame (strictly >= 0.0), never the -0.9 queued audio!
+    for i in 0..4u64 {
+        assert out4[i] >= 0.0f32
+    }
+    let d3: StreamController.Report = ctrl_st.render_interleaved_into(ring_st, mut out4)?
+    assert d3.state is .Idle
+    for i in 0..4u64 {
+        assert out4[i] >= 0.0f32
+    }
+    assert d3.flushed_frames == 16u32
+    assert ring_st.is_empty()
+
+    // 5. Running Idle consumer does not trim a larger producer block (480 in, 128 out).
+    let ring480: AudioRing = AudioRing.new(1024u32, 1u16)?
+    let ctrl480: StreamController = StreamController.new(1u16, ring480.capacity_frames(), StreamConfig {})?
+    // First idle poll clears startup_trim.
+    assert ctrl480.render_interleaved_into(ring480, mut out128.items.slice_mut(0u64, out128.len()))?.state is .Idle
+    // Push 480 frames: 128 attack (+0.5) + 352 sustain (-0.5).
+    let blk480: Vec<f32> = Vec.with_capacity(480u64)
+    for i in 0..480u64 {
+        blk480.push(if i < 128u64 { 0.5f32 } else { -0.5f32 })
+    }
+    assert ring480.push_interleaved(blk480.view_of()) is .Written { frames: 480, dropped: 0 }
+    let p1: StreamController.Report = ctrl480.render_interleaved_into(
+        ring480,
+        mut out128.items.slice_mut(0u64, out128.len()),
+    )?
+    assert p1.state is .Active
+    assert p1.flushed_frames == 0u32
+    assert ring480.available_frames() == 352u32
+    // All 128 attack frames (+0.5) play first (not trimmed away!).
+    assert (out128[127] - 0.5f32).abs() < 0.0001f32
+    // Next two 128-frame renders play sustain (-0.5) with zero underrun.
+    let p2: StreamController.Report = ctrl480.render_interleaved_into(
+        ring480,
+        mut out128.items.slice_mut(0u64, out128.len()),
+    )?
+    assert p2.underrun_frames == 0u32
+    assert (out128[127] - (-0.5f32)).abs() < 0.0001f32
+}
+
+test "stream controller stays idle on silent taps, times out stalled primes, and runs hot path with zero heap allocations" {
+    let ring: AudioRing = AudioRing.new(64u32, 2u16)?
+    let cfg: StreamConfig = StreamConfig {
+        priming_frames: 16u32,
+        fade_frames: 8u32,
+        silence_threshold: 0.0001f32,
+        idle_hold_frames: 8u32,
+        prime_timeout_frames: 32u32,
+    }
+    let ctrl: StreamController = StreamController.new(2u16, ring.capacity_frames(), cfg)?
+    let zeros: [f32; 32] = [0.0f32; 32]
+    let out: [f32; 32] = [0.0f32; 32]
+
+    // Continuous silent taps while idle never oscillate into Priming or Active.
+    for _ in 0..8 {
+        assert ring.push_interleaved(zeros) is .Written { frames: 16, dropped: 0 }
+        let rep: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+        assert rep.state is .Idle
+        assert ring.is_empty()
+    }
+
+    // Stalled prime (< priming_frames) aborts back to Idle and flushes after effective timeout (3 * 16 = 48).
+    let partial: [f32; 8] = [0.5f32; 8]
+    assert ring.push_interleaved(partial) is .Written { frames: 4, dropped: 0 }
+    let p1: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert p1.state is .Priming
+    let p2: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert p2.state is .Priming
+    let p3: StreamController.Report = ctrl.render_interleaved_into(ring, mut out)?
+    assert p3.state is .Idle
+    assert p3.flushed_frames == 4u32
+    assert ring.is_empty()
+
+    // Verify full render lifecycle runs with zero heap allocations.
+    let loud: [f32; 32] = [0.4f32; 32]
+    assert run_controller_cycle_zero_alloc(mut ctrl, ring, loud, zeros, mut out)
+}
+
+priv fn check_controller_schedule_trial(mut t: std.Tape) -> bool {
+    let ring: AudioRing = try {
+        AudioRing.new(64u32, 2u16)?
+    } catch {
+        AudioRing.Error.EmptyCapacity => return false,
+        AudioRing.Error.InvalidChannels { .. } => return false,
+        AudioRing.Error.CapacityTooLarge { .. } => return false,
+    }
+    let cfg: StreamConfig = StreamConfig {
+        priming_frames: 8u32,
+        fade_frames: 4u32,
+        silence_threshold: 0.001f32,
+        idle_hold_frames: 4u32,
+        prime_timeout_frames: 16u32,
+    }
+    let ctrl: StreamController = try {
+        StreamController.new(2u16, ring.capacity_frames(), cfg)?
+    } catch {
+        StreamController.Error.InvalidChannels { .. } => return false,
+        StreamController.Error.ChannelMismatch { .. } => return false,
+        StreamController.Error.InvalidPrimingFrames { .. } => return false,
+        StreamController.Error.InvalidFadeFrames { .. } => return false,
+        StreamController.Error.InvalidSilenceThreshold => return false,
+        StreamController.Error.InvalidIdleHoldFrames => return false,
+        StreamController.Error.InvalidPrimeTimeoutFrames => return false,
+        StreamController.Error.InvalidGain => return false,
+    }
+    let out: [f32; 16] = [0.0f32; 16]
+    let steps: u64 = t.uint_span(16u64, 64u64)
+
+    // Alternate burst sign (+1.0 vs -1.0) on every return to Idle after audible playback (when
+    // the ring is empty) so any leaked stale sample from the previous burst has opposite sign.
+    let current_sign: f32 = 1.0f32
+    let saw_audible_in_epoch: bool = false
+
+    for _ in 0..steps {
+        let prev_state: StreamState = ctrl.state()
+        let op: u64 = t.pick(8u64)
+        if op == 0u64 {
+            let frames: u64 = t.uint_span(1u64, 12u64)
+            let buf: Vec<f32> = Vec.filled(frames * 2u64, current_sign * 0.5f32)
+            let _ = ring.push_interleaved(buf.view_of())
+        } else if op == 1u64 {
+            let frames: u64 = t.uint_span(1u64, 12u64)
+            let buf: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+            let _ = ring.push_interleaved(buf.view_of())
+        } else if op == 2u64 || op == 3u64 {
+            let rep: StreamController.Report = try {
+                ctrl.render_interleaved_into(ring, mut out)?
+            } catch {
+                StreamController.Error.InvalidChannels { .. } => return false,
+                StreamController.Error.ChannelMismatch { .. } => return false,
+                StreamController.Error.InvalidPrimingFrames { .. } => return false,
+                StreamController.Error.InvalidFadeFrames { .. } => return false,
+                StreamController.Error.InvalidSilenceThreshold => return false,
+                StreamController.Error.InvalidIdleHoldFrames => return false,
+                StreamController.Error.InvalidPrimeTimeoutFrames => return false,
+                StreamController.Error.InvalidGain => return false,
+            }
+            if rep.audible_frames == 0u32 {
+                for i in 0..16 {
+                    if out[i] != 0.0f32 {
+                        return false
+                    }
+                }
+            }
+            if rep.audible_frames > 0u32 {
+                saw_audible_in_epoch = true
+                for i in 0..16 {
+                    if out[i] * current_sign < -0.00001f32 {
+                        return false
+                    }
+                }
+            }
+            if rep.state is .Idle && saw_audible_in_epoch && ring.is_empty() {
+                current_sign = -current_sign
+                saw_audible_in_epoch = false
+            }
+        } else if op == 4u64 {
+            ctrl.request_stop()
+        } else if op == 5u64 {
+            let _ = ctrl.resume(ring)
+            if ctrl.state() is .Idle && saw_audible_in_epoch && ring.is_empty() {
+                current_sign = -current_sign
+                saw_audible_in_epoch = false
+            }
+        } else if op == 6u64 {
+            if t.bool() {
+                ctrl.mute()
+            } else {
+                ctrl.unmute()
+            }
+        } else {
+            if ctrl.state() is .Faulted {
+                let rec: Option<AudioRing.FlushReport> = ctrl.recover(ring)
+                if !(rec is .Some) || !ring.is_empty() {
+                    return false
+                }
+                if saw_audible_in_epoch {
+                    current_sign = -current_sign
+                    saw_audible_in_epoch = false
+                }
+            } else {
+                let _ = ctrl.fault(ring)
+                if !(ctrl.state() is .Faulted) || !ring.is_empty() {
+                    return false
+                }
+            }
+        }
+
+        let next_state: StreamState = ctrl.state()
+        if next_state != prev_state {
+            let legal: bool = match prev_state {
+                .Idle => true,
+                .Priming => true,
+                .Active => !(next_state is .Priming),
+                .Draining => (next_state is .Idle) || (next_state is .Faulted),
+                .Faulted => next_state is .Idle,
+            }
+            if !legal {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "stream controller obeys transition matrix and prevents stale bursts across random schedules" {
+    verify.property(.{ name: "controller_schedule", seed: 202u64, trials: 48u64 }) { mut t =>
+        check_controller_schedule_trial(mut t)
+    }
+}
+
+// ============================================================================
+// pkg/verify formal model checking, liveness, conformance, and mutation gate
+// ============================================================================
+
+/// Slot tags for the finite 4-frame abstract ring buffer:
+/// `0` = empty, `1` = silence (`0.0`), `2` = current-epoch signal, `3` = stale-epoch signal.
+priv const SLOT_EMPTY: u8 = 0u8
+priv const SLOT_SILENCE: u8 = 1u8
+priv const SLOT_SIGNAL: u8 = 2u8
+priv const SLOT_STALE: u8 = 3u8
+
+/// Producer staged write state held across consumer actions (models real BeginWrite/CommitWrite
+/// interleaving across flush, fault, recover, and resume).
+@derive(Copy, Eq, Hash, Show)
+priv enum PendingWrite {
+    Idle,
+    Open { stale: bool, frames: u8 },
+}
+
+/// Finite-state abstract model of `AudioRing` + `StreamController` lifecycle with exact ring slots.
+///
+/// Uses `quantum = 2`, `priming_frames = 2`, `fade_frames = 3`, `idle_hold_frames = 2`,
+/// `prime_timeout_frames = 4`, `ring_capacity = 4` so `Priming`, nonzero `prime_wait`, odd
+/// `buf_len`, `silent_run == 1`, partial mid-fade `Draining`, and rejected stale `CommitWrite`
+/// are all genuinely reachable and checked against the real SUT.
+@derive(Copy, Eq, Hash, Show)
+priv struct LifecycleState {
+    priv state: StreamState,
+    priv mode: RunMode,
+    priv drain_kind: DrainKind,
+    priv startup_trim: bool,
+    priv epoch_parity: u8,
+    priv buf: [u8; 4],
+    priv buf_len: u8,
+    priv pending_write: PendingWrite,
+    priv prime_wait: u8,
+    priv silent_run: u8,
+    priv fade_rem: u8,
+    priv fade_target_up: bool,
+    priv has_last_signal: bool,
+    priv emitted_stale: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleAction {
+    PushSignal1,
+    PushSignal2,
+    PushSilence1,
+    BeginWrite1,
+    CommitWrite,
+    Render2,
+    RequestStop,
+    Resume,
+    Fault,
+    Recover,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecyclePred {
+    IsIdle,
+    IsDraining,
+    IsFaulted,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleLaw {
+    RenderTick,
+    RecoverFault,
+}
+
+@derive(Copy)
+priv struct LifecycleModel {
+    /// Mutation-gate knob: when `true`, skips flushing the ring on `Draining(.Stop) -> Idle` so
+    /// `verify.breaks` proves the model checker catches stale-sample leakage.
+    priv inject_skip_flush_bug: bool,
+}
+
+priv fn push_slots(buf: [u8; 4], len: u8, tag: u8, count: u8) -> ([u8; 4], u8) {
+    let next: [u8; 4] = buf
+    let n: u8 = len
+    let added: u8 = 0u8
+    while added < count && n < 4u8 {
+        next[n.to_u64()] = tag
+        n += 1u8
+        added += 1u8
+    }
+    (next, n)
+}
+
+priv fn pop_slots(buf: [u8; 4], len: u8, count: u8) -> ([u8; 4], u8) {
+    let take: u8 = if count < len { count } else { len }
+    let next: [u8; 4] = [SLOT_EMPTY; 4]
+    let rem: u8 = len - take
+    for i in 0..rem.to_u64() {
+        next[i] = buf[take.to_u64() + i]
+    }
+    (next, rem)
+}
+
+priv fn mark_remaining_stale(buf: [u8; 4], len: u8) -> [u8; 4] {
+    let next: [u8; 4] = [SLOT_EMPTY; 4]
+    for i in 0..len.to_u64() {
+        next[i] = if buf[i] == SLOT_SIGNAL { SLOT_STALE } else { buf[i] }
+    }
+    next
+}
+
+priv fn has_stale_slot(buf: [u8; 4], len: u8) -> bool {
+    for i in 0..len.to_u64() {
+        if buf[i] == SLOT_STALE {
+            return true
+        }
+    }
+    false
+}
+
+priv fn model_flush(s: LifecycleState) -> LifecycleState {
+    let next_pw: PendingWrite = match s.pending_write {
+        .Idle => .Idle,
+        .Open { frames, .. } => .Open { stale: true, frames },
+    }
+    LifecycleState {
+        epoch_parity: s.epoch_parity ^ 1u8,
+        buf: [SLOT_EMPTY; 4],
+        buf_len: 0u8,
+        pending_write: next_pw,
+        prime_wait: 0u8,
+        silent_run: 0u8,
+        fade_rem: 0u8,
+        fade_target_up: false,
+        has_last_signal: false,
+        ..s
+    }
+}
+
+priv fn model_discard_leading_silence_keeping(
+    buf: [u8; 4],
+    len: u8,
+    min_keep: u8,
+) -> (bool, [u8; 4], u8) {
+    let leading_sil: u8 = 0u8
+    while leading_sil < len && buf[leading_sil.to_u64()] == SLOT_SILENCE {
+        leading_sil += 1u8
+    }
+    if leading_sil == len {
+        return (false, [SLOT_EMPTY; 4], 0u8)
+    }
+    let discard: u8 = if min_keep > 0u8 && len >= min_keep {
+        let max_drop: u8 = len - min_keep
+        if leading_sil < max_drop { leading_sil } else { max_drop }
+    } else {
+        leading_sil
+    }
+    let (rem_buf, rem_len): ([u8; 4], u8) = pop_slots(buf, len, discard)
+    (true, rem_buf, rem_len)
+}
+
+priv fn model_finish_to_idle(s: LifecycleState, preserve_onset: bool, skip_flush_bug: bool) -> LifecycleState {
+    if preserve_onset {
+        if s.buf_len == 0u8 {
+            return LifecycleState {
+                state: .Idle,
+                startup_trim: false,
+                prime_wait: 0u8,
+                silent_run: 0u8,
+                fade_rem: 0u8,
+                fade_target_up: false,
+                has_last_signal: false,
+                ..s
+            }
+        }
+        let (_, rem_buf, rem_len): (bool, [u8; 4], u8) = model_discard_leading_silence_keeping(
+            s.buf,
+            s.buf_len,
+            2u8,
+        )
+        return LifecycleState {
+            state: .Idle,
+            startup_trim: false,
+            buf: rem_buf,
+            buf_len: rem_len,
+            prime_wait: 0u8,
+            silent_run: 0u8,
+            fade_rem: 0u8,
+            fade_target_up: false,
+            has_last_signal: false,
+            ..s
+        }
+    }
+    if skip_flush_bug {
+        return LifecycleState {
+            state: .Idle,
+            startup_trim: false,
+            epoch_parity: s.epoch_parity ^ 1u8,
+            buf: mark_remaining_stale(s.buf, s.buf_len),
+            prime_wait: 0u8,
+            silent_run: 0u8,
+            fade_rem: 0u8,
+            fade_target_up: false,
+            has_last_signal: false,
+            ..s
+        }
+    }
+    let fl: LifecycleState = model_flush(s)
+    LifecycleState { state: .Idle, startup_trim: false, ..fl }
+}
+
+impl verify.Named<LifecycleAction> for LifecycleModel {
+    fn action_name(_m: LifecycleModel, a: LifecycleAction) -> str {
+        match a {
+            .PushSignal1 => "push_signal_1",
+            .PushSignal2 => "push_signal_2",
+            .PushSilence1 => "push_silence_1",
+            .BeginWrite1 => "begin_write_1",
+            .CommitWrite => "commit_write",
+            .Render2 => "render_2",
+            .RequestStop => "request_stop",
+            .Resume => "resume",
+            .Fault => "fault",
+            .Recover => "recover",
+        }
+    }
+}
+
+impl verify.Model<LifecycleState, LifecycleAction> for LifecycleModel {
+    fn init(_m: LifecycleModel, mut out: Vec<LifecycleState>) {
+        out.push(LifecycleState {
+            state: .Idle,
+            mode: .Running,
+            drain_kind: .Stop,
+            startup_trim: true,
+            epoch_parity: 0u8,
+            buf: [SLOT_EMPTY; 4],
+            buf_len: 0u8,
+            pending_write: .Idle,
+            prime_wait: 0u8,
+            silent_run: 0u8,
+            fade_rem: 0u8,
+            fade_target_up: false,
+            has_last_signal: false,
+            emitted_stale: false,
+        })
+    }
+
+    fn actions(_m: LifecycleModel, s: LifecycleState, mut out: Vec<LifecycleAction>) {
+        if s.pending_write is .Idle {
+            out.push(.PushSignal1)
+            out.push(.PushSignal2)
+            out.push(.PushSilence1)
+            if s.buf_len < 4u8 {
+                out.push(.BeginWrite1)
+            }
+        } else {
+            out.push(.CommitWrite)
+        }
+        out.push(.Render2)
+        if s.mode is .Running {
+            out.push(.RequestStop)
+        } else {
+            out.push(.Resume)
+        }
+        if s.state is .Faulted {
+            out.push(.Recover)
+        } else {
+            out.push(.Fault)
+        }
+    }
+
+    fn step(m: LifecycleModel, s: LifecycleState, a: LifecycleAction) -> Option<LifecycleState> {
+        match a {
+            .PushSignal1 => {
+                if !(s.pending_write is .Idle) { return .None }
+                let (buf, buf_len): ([u8; 4], u8) = push_slots(s.buf, s.buf_len, SLOT_SIGNAL, 1u8)
+                .Some(LifecycleState { buf, buf_len, ..s })
+            },
+            .PushSignal2 => {
+                if !(s.pending_write is .Idle) { return .None }
+                let (buf, buf_len): ([u8; 4], u8) = push_slots(s.buf, s.buf_len, SLOT_SIGNAL, 2u8)
+                .Some(LifecycleState { buf, buf_len, ..s })
+            },
+            .PushSilence1 => {
+                if !(s.pending_write is .Idle) { return .None }
+                let (buf, buf_len): ([u8; 4], u8) = push_slots(s.buf, s.buf_len, SLOT_SILENCE, 1u8)
+                .Some(LifecycleState { buf, buf_len, ..s })
+            },
+            .BeginWrite1 => {
+                if !(s.pending_write is .Idle) || s.buf_len >= 4u8 { return .None }
+                .Some(LifecycleState {
+                    pending_write: .Open { stale: false, frames: 1u8 },
+                    ..s
+                })
+            },
+            .CommitWrite => {
+                match s.pending_write {
+                    .Idle => return .None,
+                    .Open { stale, frames } => {
+                        if stale {
+                            // Flush advanced epoch while write was open: CAS rejects stale commit.
+                            return .Some(LifecycleState { pending_write: .Idle, ..s })
+                        }
+                        let (buf, buf_len): ([u8; 4], u8) = push_slots(s.buf, s.buf_len, SLOT_SIGNAL, frames)
+                        return .Some(LifecycleState { buf, buf_len, pending_write: .Idle, ..s })
+                    },
+                }
+            },
+            .RequestStop => {
+                if s.mode is .Stopping { return .None }
+                let next_kind: DrainKind = if s.state is .Draining && s.drain_kind is .IdleHold {
+                    .StoppedIdleHold
+                } else {
+                    s.drain_kind
+                }
+                .Some(LifecycleState { mode: .Stopping, drain_kind: next_kind, ..s })
+            },
+            .Resume => {
+                if s.mode is .Running { return .None }
+                if s.state is .Idle || s.state is .Faulted {
+                    let fl: LifecycleState = model_flush(s)
+                    return .Some(LifecycleState { mode: .Running, startup_trim: true, ..fl })
+                }
+                .Some(LifecycleState { mode: .Running, ..s })
+            },
+            .Fault => {
+                if s.state is .Faulted { return .None }
+                let fl: LifecycleState = model_flush(s)
+                .Some(LifecycleState { state: .Faulted, ..fl })
+            },
+            .Recover => {
+                if !(s.state is .Faulted) { return .None }
+                let fl: LifecycleState = model_flush(s)
+                .Some(LifecycleState { state: .Idle, startup_trim: true, ..fl })
+            },
+            .Render2 => {
+                if s.state is .Faulted {
+                    return .Some(s)
+                }
+                let cur: LifecycleState = s
+                let frame_idx: u8 = 0u8
+                let trim_startup_backlog: bool = false
+
+                if cur.state is .Idle {
+                    let can_trim: bool = cur.startup_trim
+                    cur = LifecycleState { startup_trim: false, ..cur }
+                    if cur.mode is .Stopping {
+                        if cur.buf_len > 0u8 {
+                            return .Some(model_flush(cur))
+                        }
+                        return .Some(cur)
+                    }
+                    if cur.buf_len == 0u8 {
+                        return .Some(cur)
+                    }
+                    let (found, rem_buf, rem_len): (bool, [u8; 4], u8) = model_discard_leading_silence_keeping(
+                        cur.buf,
+                        cur.buf_len,
+                        2u8,
+                    )
+                    if !found {
+                        return .Some(LifecycleState { buf: rem_buf, buf_len: 0u8, ..cur })
+                    }
+                    cur = LifecycleState {
+                        state: .Priming,
+                        buf: rem_buf,
+                        buf_len: rem_len,
+                        prime_wait: 0u8,
+                        silent_run: 0u8,
+                        ..cur
+                    }
+                    trim_startup_backlog = can_trim
+                }
+
+                if cur.state is .Priming {
+                    if cur.mode is .Stopping {
+                        return .Some(model_finish_to_idle(cur, false, false))
+                    }
+                    if cur.buf_len >= 2u8 {
+                        let (tbuf, tlen): ([u8; 4], u8) = if trim_startup_backlog && cur.buf_len > 2u8 {
+                            pop_slots(cur.buf, cur.buf_len, cur.buf_len - 2u8)
+                        } else {
+                            (cur.buf, cur.buf_len)
+                        }
+                        cur = LifecycleState {
+                            state: .Active,
+                            buf: tbuf,
+                            buf_len: tlen,
+                            prime_wait: 0u8,
+                            silent_run: 0u8,
+                            fade_rem: 3u8,
+                            fade_target_up: true,
+                            ..cur
+                        }
+                    } else {
+                        let waited: u8 = cur.prime_wait + 2u8
+                        if waited >= 6u8 {
+                            return .Some(model_finish_to_idle(cur, false, false))
+                        }
+                        return .Some(LifecycleState { prime_wait: waited, ..cur })
+                    }
+                }
+
+                if cur.state is .Active {
+                    if cur.mode is .Stopping {
+                        let already_zero: bool = !cur.fade_target_up && cur.fade_rem == 0u8
+                        cur = LifecycleState {
+                            state: .Draining,
+                            drain_kind: .Stop,
+                            fade_rem: if already_zero { 0u8 } else { 3u8 },
+                            fade_target_up: false,
+                            ..cur
+                        }
+                    } else {
+                        let sil: u8 = cur.silent_run
+                        let leaked: bool = cur.emitted_stale
+                        let last_sig: bool = cur.has_last_signal
+                        let life_rem: u8 = cur.fade_rem
+                        let life_up: bool = cur.fade_target_up
+                        let consumed: u8 = 0u8
+                        let drained_mid: bool = for k in 0..2u8 {
+                            if k < cur.buf_len {
+                                let slot: u8 = cur.buf[k.to_u64()]
+                                consumed = k + 1u8
+                                if !life_up {
+                                    life_up = true
+                                    life_rem = 3u8
+                                }
+                                if life_rem > 0u8 {
+                                    life_rem -= 1u8
+                                }
+                                if slot == SLOT_STALE {
+                                    leaked = true
+                                }
+                                if slot == SLOT_SILENCE {
+                                    sil += 1u8
+                                    last_sig = false
+                                } else {
+                                    sil = 0u8
+                                    last_sig = true
+                                }
+                            } else {
+                                if life_up {
+                                    let is_zero: bool = life_rem == 3u8
+                                    life_up = false
+                                    life_rem = if is_zero { 0u8 } else { 3u8 }
+                                }
+                                if life_rem > 0u8 {
+                                    life_rem -= 1u8
+                                }
+                                if !life_up && life_rem == 0u8 {
+                                    last_sig = false
+                                }
+                                sil += 1u8
+                            }
+                            if sil >= 2u8 {
+                                frame_idx = k + 1u8
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        let (rem_buf, rem_len): ([u8; 4], u8) = pop_slots(cur.buf, cur.buf_len, consumed)
+                        if !drained_mid {
+                            return .Some(LifecycleState {
+                                buf: rem_buf,
+                                buf_len: rem_len,
+                                silent_run: sil,
+                                fade_rem: life_rem,
+                                fade_target_up: life_up,
+                                has_last_signal: last_sig,
+                                emitted_stale: leaked,
+                                ..cur
+                            })
+                        }
+                        let already_zero: bool = !life_up && life_rem == 0u8
+                        let next_fade: u8 = if already_zero || !last_sig { 0u8 } else { 3u8 }
+                        cur = LifecycleState {
+                            state: .Draining,
+                            drain_kind: .IdleHold,
+                            buf: rem_buf,
+                            buf_len: rem_len,
+                            silent_run: sil,
+                            fade_rem: next_fade,
+                            fade_target_up: false,
+                            has_last_signal: last_sig,
+                            emitted_stale: leaked,
+                            ..cur
+                        }
+                    }
+                }
+
+                if cur.state is .Draining {
+                    let rem: u8 = 2u8 - frame_idx
+                    let drain_now: u8 = if rem < cur.fade_rem { rem } else { cur.fade_rem }
+                    if drain_now > 0u8 {
+                        if cur.drain_kind is .Stop {
+                            let take: u8 = if cur.buf_len < drain_now { cur.buf_len } else { drain_now }
+                            let next_last_sig: bool = if take > 0u8 {
+                                cur.buf[(take - 1u8).to_u64()] != SLOT_SILENCE
+                            } else {
+                                cur.has_last_signal
+                            }
+                            let (rem_buf, rem_len): ([u8; 4], u8) = pop_slots(cur.buf, cur.buf_len, take)
+                            cur = LifecycleState {
+                                buf: rem_buf,
+                                buf_len: rem_len,
+                                has_last_signal: next_last_sig,
+                                ..cur
+                            }
+                        }
+                        cur = LifecycleState { fade_rem: cur.fade_rem - drain_now, ..cur }
+                    }
+                    if cur.fade_rem == 0u8 {
+                        let preserve: bool = cur.drain_kind is .IdleHold
+                        let bug: bool = m.inject_skip_flush_bug && (cur.drain_kind is .Stop)
+                        return .Some(model_finish_to_idle(cur, preserve, bug))
+                    }
+                    return .Some(cur)
+                }
+                .Some(cur)
+            },
+        }
+    }
+
+    fn check(_m: LifecycleModel, s: LifecycleState, mut broken: Vec<verify.FailureId>) {
+        if s.emitted_stale {
+            broken.push(verify.FailureId.invariant("render", .Custom("stale_sample_emitted")))
+        }
+        if (s.state is .Idle || s.state is .Faulted) && has_stale_slot(s.buf, s.buf_len) {
+            broken.push(verify.FailureId.invariant("idle", .Custom("stale_tail_unflushed")))
+        }
+    }
+}
+
+impl verify.Temporal<LifecycleState, LifecycleAction, LifecyclePred, LifecycleLaw> for LifecycleModel {
+    fn holds(_m: LifecycleModel, p: LifecyclePred, s: LifecycleState) -> bool {
+        match p {
+            .IsIdle => s.state is .Idle,
+            .IsDraining => s.state is .Draining,
+            .IsFaulted => s.state is .Faulted,
+        }
+    }
+
+    fn law(_m: LifecycleModel, a: LifecycleAction) -> Option<LifecycleLaw> {
+        match a {
+            .Render2 => .Some(.RenderTick),
+            .Recover => .Some(.RecoverFault),
+            .PushSignal1 | .PushSignal2 | .PushSilence1 | .BeginWrite1 | .CommitWrite | .RequestStop | .Resume | .Fault => .None,
+        }
+    }
+
+    fn law_bit(_m: LifecycleModel, law: LifecycleLaw) -> u8 {
+        match law {
+            .RenderTick => 0u8,
+            .RecoverFault => 1u8,
+        }
+    }
+
+    fn properties(
+        _m: LifecycleModel,
+        mut props: Vec<verify.Property<LifecyclePred>>,
+        mut fair: Vec<verify.Fairness<LifecycleLaw>>,
+    ) {
+        props.push(.LeadsTo { trigger: .IsDraining, response: .IsIdle })
+        props.push(.LeadsTo { trigger: .IsFaulted, response: .IsIdle })
+        fair.push(.Weak { law: .RenderTick })
+        fair.push(.Weak { law: .RecoverFault })
+    }
+}
+
+/// Concrete SUT wrapping real `AudioRing` + `StreamController` with a real open `WriteBatch`.
+priv struct LifecycleSut {
+    priv ring: AudioRing,
+    priv ctrl: StreamController,
+    priv open_batch: Option<AudioRing.WriteBatch>,
+    priv open_epoch: u32,
+    priv emitted_stale: bool,
+}
+
+priv fn epoch_signal(parity: u8) -> f32 {
+    if parity == 0u8 { 0.5f32 } else { -0.5f32 }
+}
+
+impl verify.Sut<LifecycleState, LifecycleAction> for LifecycleSut {
+    fn reset(mut sut: LifecycleSut) {
+        for i in 0..sut.ring.samples.len() {
+            sut.ring.samples[i].store(0u32, .Relaxed)
+        }
+        sut.ring.write_state.value.store(0u64, .Release)
+        sut.ring.read_pos.value.store(0u32, .Release)
+        sut.ctrl.state = .Idle
+        sut.ctrl.mode = .Running
+        sut.ctrl.drain_kind = .Stop
+        sut.ctrl.startup_trim = true
+        sut.ctrl.mute_state = .Unmuted
+        sut.ctrl.target_gain = 1.0f32
+        ramp_snap(mut sut.ctrl.lifecycle_fade, 0.0f32)
+        ramp_snap(mut sut.ctrl.gain_fade, 1.0f32)
+        sut.ctrl.silent_frames = 0u32
+        sut.ctrl.priming_elapsed = 0u32
+        clear_last_frame(mut sut.ctrl)
+        sut.open_batch = .None
+        sut.open_epoch = 0u32
+        sut.emitted_stale = false
+    }
+
+    fn apply(mut sut: LifecycleSut, a: LifecycleAction) fails { verify.Refused } {
+        let parity: u8 = (sut.ring.epoch() & 1u32).to_u8()
+        match a {
+            .PushSignal1 => {
+                if sut.open_batch is .Some { fail verify.Refused {} }
+                let s: f32 = epoch_signal(parity)
+                let buf: [f32; 1] = [s]
+                let _ = sut.ring.push_interleaved(buf)
+            },
+            .PushSignal2 => {
+                if sut.open_batch is .Some { fail verify.Refused {} }
+                let s: f32 = epoch_signal(parity)
+                let buf: [f32; 2] = [s, s]
+                let _ = sut.ring.push_interleaved(buf)
+            },
+            .PushSilence1 => {
+                if sut.open_batch is .Some { fail verify.Refused {} }
+                let zeros: [f32; 1] = [0.0f32]
+                let _ = sut.ring.push_interleaved(zeros)
+            },
+            .BeginWrite1 => {
+                if sut.open_batch is .Some || sut.ring.free_frames() == 0u32 {
+                    fail verify.Refused {}
+                }
+                let b: AudioRing.WriteBatch = sut.ring.begin_write(1u32)
+                if b.frames() != 1u32 {
+                    fail verify.Refused {}
+                }
+                let s: f32 = epoch_signal(parity)
+                let plane: [f32; 1] = [s]
+                let _ = sut.ring.write_plane(b, 0u16, plane)
+                sut.open_batch = .Some(b)
+                sut.open_epoch = sut.ring.epoch()
+            },
+            .CommitWrite => {
+                let .Some(b) = sut.open_batch else {
+                    fail verify.Refused {}
+                }
+                let committed: bool = sut.ring.commit_write(b)
+                // If epoch changed while write was open, commit MUST fail.
+                if sut.open_epoch != sut.ring.epoch() && committed {
+                    sut.emitted_stale = true
+                }
+                sut.open_batch = .None
+            },
+            .RequestStop => {
+                if sut.ctrl.is_stopping() {
+                    fail verify.Refused {}
+                }
+                sut.ctrl.request_stop()
+            },
+            .Resume => {
+                if !sut.ctrl.is_stopping() {
+                    fail verify.Refused {}
+                }
+                let _ = sut.ctrl.resume(sut.ring)
+            },
+            .Fault => {
+                if sut.ctrl.state() is .Faulted {
+                    fail verify.Refused {}
+                }
+                let _ = sut.ctrl.fault(sut.ring)
+            },
+            .Recover => {
+                if !(sut.ctrl.state() is .Faulted) {
+                    fail verify.Refused {}
+                }
+                let _ = sut.ctrl.recover(sut.ring)
+            },
+            .Render2 => {
+                let out: [f32; 2] = [0.0f32, 0.0f32]
+                let sign: f32 = epoch_signal(parity)
+                let rep: StreamController.Report = try {
+                    sut.ctrl.render_interleaved_into(sut.ring, mut out)?
+                } catch {
+                    StreamController.Error.InvalidChannels { .. } => fail verify.Refused {},
+                    StreamController.Error.ChannelMismatch { .. } => fail verify.Refused {},
+                    StreamController.Error.InvalidPrimingFrames { .. } => fail verify.Refused {},
+                    StreamController.Error.InvalidFadeFrames { .. } => fail verify.Refused {},
+                    StreamController.Error.InvalidSilenceThreshold => fail verify.Refused {},
+                    StreamController.Error.InvalidIdleHoldFrames => fail verify.Refused {},
+                    StreamController.Error.InvalidPrimeTimeoutFrames => fail verify.Refused {},
+                    StreamController.Error.InvalidGain => fail verify.Refused {},
+                }
+                if rep.audible_frames > 0u32 {
+                    for i in 0..2 {
+                        if out[i] * sign < -0.00001f32 {
+                            sut.emitted_stale = true
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn observe(sut: LifecycleSut) -> LifecycleState {
+        let parity: u8 = (sut.ring.epoch() & 1u32).to_u8()
+        let expected_sign: f32 = epoch_signal(parity)
+        let batch: AudioRing.ReadBatch = sut.ring.begin_read(4u32)
+        let avail: u8 = batch.frames().to_u8()
+        let buf: [u8; 4] = [SLOT_EMPTY; 4]
+        for k in 0..avail {
+            let s: f32 = ring_batch_sample(sut.ring, batch, k.to_u32(), 0u16)
+            if s.abs() <= 0.001f32 {
+                buf[k.to_u64()] = SLOT_SILENCE
+            } else if s * expected_sign > 0.0f32 {
+                buf[k.to_u64()] = SLOT_SIGNAL
+            } else {
+                buf[k.to_u64()] = SLOT_STALE
+            }
+        }
+        let pw: PendingWrite = match sut.open_batch {
+            .Some(b) => .Open { stale: sut.open_epoch != sut.ring.epoch(), frames: b.frames().to_u8() },
+            .None => .Idle,
+        }
+        LifecycleState {
+            state: sut.ctrl.state(),
+            mode: if sut.ctrl.is_stopping() { .Stopping } else { .Running },
+            drain_kind: sut.ctrl.drain_kind,
+            startup_trim: sut.ctrl.startup_trim,
+            epoch_parity: parity,
+            buf,
+            buf_len: avail,
+            pending_write: pw,
+            prime_wait: sut.ctrl.priming_elapsed.to_u8(),
+            silent_run: sut.ctrl.silent_frames.to_u8(),
+            fade_rem: sut.ctrl.lifecycle_fade.remaining.to_u8(),
+            fade_target_up: sut.ctrl.lifecycle_fade.target > 0.5f32,
+            has_last_signal: !last_frame_is_silent(sut.ctrl),
+            emitted_stale: sut.emitted_stale,
+        }
+    }
+}
+
+test "pkg/verify proves ring-buffer and idle-drain safety, liveness, reachability, conformance, and mutation detection" {
+    let sp = verify.spec<LifecycleModel, LifecycleState, LifecycleAction>(
+        LifecycleModel { inject_skip_flush_bug: false },
+    )
+    let space = sp.explore(.{ name: "bleed_core_lifecycle", deadlock: true })
+    sp.liveness(space, .{ name: "bleed_core_liveness" })
+
+    // Verify all interesting corner states were genuinely explored (no dead branches in the model).
+    let saw_priming: bool = false
+    let saw_prime_wait: bool = false
+    let saw_odd_buf: bool = false
+    let saw_silent_1: bool = false
+    let saw_partial_drain: bool = false
+    let saw_stale_pending: bool = false
+    let n_states: u64 = space.states_len()
+    for i in 0..n_states {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        if st.state is .Priming { saw_priming = true }
+        if st.prime_wait > 0u8 { saw_prime_wait = true }
+        if (st.buf_len & 1u8) == 1u8 { saw_odd_buf = true }
+        if st.silent_run == 1u8 { saw_silent_1 = true }
+        if st.state is .Draining && st.fade_rem > 0u8 && st.fade_rem < 3u8 { saw_partial_drain = true }
+        if st.pending_write is .Open { stale: true, .. } { saw_stale_pending = true }
+    }
+    assert saw_priming
+    assert saw_prime_wait
+    assert saw_odd_buf
+    assert saw_silent_1
+    assert saw_partial_drain
+    assert saw_stale_pending
+
+    let cfg: StreamConfig = StreamConfig {
+        priming_frames: 2u32,
+        fade_frames: 3u32,
+        silence_threshold: 0.001f32,
+        idle_hold_frames: 2u32,
+        prime_timeout_frames: 4u32,
+    }
+    let sut: LifecycleSut = LifecycleSut {
+        ring: AudioRing.new(4u32, 1u16)?,
+        ctrl: StreamController.new(1u16, 4u32, cfg)?,
+        open_batch: .None,
+        open_epoch: 0u32,
+        emitted_stale: false,
+    }
+    sp.conform(space, mut sut, .{ name: "bleed_core_conform" })
+
+    // Fail-first mutation gate: skipping ring.flush() on Draining(.Stop) -> Idle must be caught.
+    let mutant = verify.spec<LifecycleModel, LifecycleState, LifecycleAction>(
+        LifecycleModel { inject_skip_flush_bug: true },
+    ).try_explore(.{ name: "bleed_core_mutant", deadlock: true }).verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "skip_flush_on_drain",
+            mutant,
+            op: .Some("idle"),
+            kind: .Some(.Custom("stale_tail_unflushed")),
+        ),
+    ])
+}

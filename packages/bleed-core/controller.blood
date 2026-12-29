@@ -1,0 +1,723 @@
+namespace bleed.core
+
+/// Maximum micro-fade ramp length in frames (`1..=MAX_FADE_FRAMES`).
+pub const MAX_FADE_FRAMES: u32 = 256
+
+/// Orthogonal user mute state (independent of `StreamState`).
+@derive(Copy, Eq, Hash, Show)
+pub enum MuteState {
+    Unmuted,
+    Muted,
+}
+
+/// Consumer run intent (`Running` permits `Idle -> Priming`; `Stopping` drives active streams
+/// cleanly through `Draining -> Idle`).
+@derive(Copy, Eq, Hash, Show)
+priv enum RunMode {
+    Running,
+    Stopping,
+}
+
+/// Why a stream entered `Draining`:
+/// - `Stop`: explicit stop while active; fades from ring/last_frame and flushes unconditionally.
+/// - `IdleHold`: automatic silence/underrun hold; fades `last_frame` only and preserves a fresh onset.
+/// - `StoppedIdleHold`: `request_stop()` arrived during an `IdleHold` drain; keeps fading
+///   `last_frame` only (never reading stopped-window samples) and flushes unconditionally on `Idle`.
+@derive(Copy, Eq, Hash, Show)
+priv enum DrainKind {
+    Stop,
+    IdleHold,
+    StoppedIdleHold,
+}
+
+/// Linear per-sample gain ramp for click-free start, stop, underrun, mute, and gain edges.
+@derive(Copy, Eq, Show)
+priv struct FadeRamp {
+    priv current: f32,
+    priv target: f32,
+    priv step: f32,
+    priv remaining: u32,
+}
+
+priv fn ramp_settled(value: f32) -> FadeRamp {
+    let v: f32 = if value.is_finite() && value >= 0.0f32 { value } else { 0.0f32 }
+    FadeRamp { current: v, target: v, step: 0.0f32, remaining: 0u32 }
+}
+
+priv fn ramp_to(mut ramp: FadeRamp, target: f32, frames: u32) {
+    let t: f32 = if target.is_finite() && target >= 0.0f32 { target } else { 0.0f32 }
+    ramp.target = t
+    if frames == 0u32 || ramp.current == t {
+        ramp.current = t
+        ramp.step = 0.0f32
+        ramp.remaining = 0u32
+        return
+    }
+    ramp.step = (t - ramp.current) / frames.to_f32()
+    ramp.remaining = frames
+}
+
+@inline
+priv fn ramp_snap(mut ramp: FadeRamp, value: f32) {
+    let v: f32 = if value.is_finite() && value >= 0.0f32 { value } else { 0.0f32 }
+    ramp.current = v
+    ramp.target = v
+    ramp.step = 0.0f32
+    ramp.remaining = 0u32
+}
+
+@inline
+priv fn ramp_next(mut ramp: FadeRamp) -> f32 {
+    if ramp.remaining == 0u32 {
+        return ramp.current
+    }
+    ramp.remaining -= 1u32
+    if ramp.remaining == 0u32 {
+        ramp.current = ramp.target
+        ramp.step = 0.0f32
+    } else {
+        ramp.current = ramp.current + ramp.step
+    }
+    ramp.current
+}
+
+/// Configuration for a `StreamController`.
+///
+/// Defaults target 48 kHz / 128-frame (~2.67 ms) low-latency direct routing with a 32-frame
+/// (~0.67 ms) micro-fade de-clicker and a 2048-frame (~42.7 ms) silence-hold window.
+@derive(Copy, Eq, Show)
+pub struct StreamConfig {
+    /// Minimum buffered frames required to leave `Priming` and enter `Active`.
+    pub priming_frames: u32 = 128u32,
+    /// Micro-fade ramp length in frames (`1..=MAX_FADE_FRAMES`, typically 16–32).
+    pub fade_frames: u32 = 32u32,
+    /// Linear amplitude threshold at or below which a frame counts as silent (~-100 dBFS).
+    pub silence_threshold: f32 = 0.00001f32,
+    /// Consecutive silent or underrun frames before `Active` automatically enters `Draining`.
+    pub idle_hold_frames: u32 = 2048u32,
+    /// Consecutive output frames spent waiting in `Priming` before aborting back to `Idle`.
+    pub prime_timeout_frames: u32 = 1024u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamController.Error {
+    InvalidChannels { channels: u16 },
+    ChannelMismatch { expected: u16, actual: u16 },
+    InvalidPrimingFrames { priming_frames: u32, ring_capacity: u32 },
+    InvalidFadeFrames { fade_frames: u32 },
+    InvalidSilenceThreshold,
+    InvalidIdleHoldFrames,
+    InvalidPrimeTimeoutFrames,
+    InvalidGain,
+}
+
+/// Summary of one consumer `render_interleaved_into` quantum.
+@derive(Copy, Eq, Show)
+pub struct StreamController.Report {
+    pub state: StreamState,
+    pub epoch: u32,
+    pub rendered_frames: u32,
+    pub audible_frames: u32,
+    pub underrun_frames: u32,
+    pub flushed_frames: u32,
+}
+
+@inline
+priv fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0f32 }
+}
+
+/// Consumer-side epoch lifecycle controller for an `AudioRing`.
+///
+/// Threading contract: all `StreamController` methods—including `render_interleaved_into`,
+/// `request_stop`, `resume`, `mute`, `unmute`, `set_gain`, `fault`, and `recover`—belong to the
+/// single consumer audio thread.
+///
+/// Enforces `StreamState.can_transition`, micro-fades start/stop/underrun/mute/gain edges, trims
+/// excess backlog on prime, and guarantees zero stale-sample bursts across stop/start cycles.
+/// Allocates `last_frame` once in `new()`; all render and control methods allocate zero heap bytes.
+pub struct StreamController {
+    priv channels: u16,
+    priv config: StreamConfig,
+    priv state: StreamState,
+    priv mode: RunMode,
+    priv drain_kind: DrainKind,
+    priv startup_trim: bool,
+    priv mute_state: MuteState,
+    priv target_gain: f32,
+    priv lifecycle_fade: FadeRamp,
+    priv gain_fade: FadeRamp,
+    priv silent_frames: u32,
+    priv priming_elapsed: u32,
+    priv last_frame: Vec<f32>,
+}
+
+/// Creates a validated `StreamController` sized for a ring of `ring_capacity` frames and
+/// `channels` channels.
+pub fn StreamController.new(
+    channels: u16,
+    ring_capacity: u32,
+    config: StreamConfig,
+) -> StreamController fails { StreamController.Error } {
+    if channels == 0u16 || channels > MAX_CHANNELS {
+        fail .InvalidChannels { channels }
+    }
+    if config.priming_frames == 0u32 || config.priming_frames > ring_capacity {
+        fail .InvalidPrimingFrames { priming_frames: config.priming_frames, ring_capacity }
+    }
+    if config.fade_frames == 0u32 || config.fade_frames > MAX_FADE_FRAMES {
+        fail .InvalidFadeFrames { fade_frames: config.fade_frames }
+    }
+    if !config.silence_threshold.is_finite() || config.silence_threshold < 0.0f32 {
+        fail .InvalidSilenceThreshold
+    }
+    if config.idle_hold_frames == 0u32 {
+        fail .InvalidIdleHoldFrames
+    }
+    if config.prime_timeout_frames == 0u32 {
+        fail .InvalidPrimeTimeoutFrames
+    }
+    StreamController {
+        channels,
+        config,
+        state: .Idle,
+        mode: .Running,
+        drain_kind: .Stop,
+        startup_trim: true,
+        mute_state: .Unmuted,
+        target_gain: 1.0f32,
+        lifecycle_fade: ramp_settled(0.0f32),
+        gain_fade: ramp_settled(1.0f32),
+        silent_frames: 0u32,
+        priming_elapsed: 0u32,
+        last_frame: Vec.filled(channels.to_u64(), 0.0f32),
+    }
+}
+
+@inline
+pub fn StreamController.state(ctrl: StreamController) -> StreamState {
+    ctrl.state
+}
+
+@inline
+pub fn StreamController.channels(ctrl: StreamController) -> u16 {
+    ctrl.channels
+}
+
+@inline
+pub fn StreamController.config(ctrl: StreamController) -> StreamConfig {
+    ctrl.config
+}
+
+@inline
+pub fn StreamController.mute_state(ctrl: StreamController) -> MuteState {
+    ctrl.mute_state
+}
+
+@inline
+pub fn StreamController.is_muted(ctrl: StreamController) -> bool {
+    ctrl.mute_state is .Muted
+}
+
+@inline
+pub fn StreamController.gain(ctrl: StreamController) -> f32 {
+    ctrl.target_gain
+}
+
+@inline
+pub fn StreamController.is_stopping(ctrl: StreamController) -> bool {
+    ctrl.mode is .Stopping
+}
+
+@inline
+priv fn steady_gain_target(ctrl: StreamController) -> f32 {
+    if ctrl.mute_state is .Muted { 0.0f32 } else { ctrl.target_gain }
+}
+
+/// Ramps output cleanly to silence without changing `StreamState`.
+pub fn StreamController.mute(mut ctrl: StreamController) {
+    ctrl.mute_state = .Muted
+    if ctrl.state.is_audible() {
+        ramp_to(mut ctrl.gain_fade, 0.0f32, ctrl.config.fade_frames)
+    } else {
+        ramp_snap(mut ctrl.gain_fade, 0.0f32)
+    }
+}
+
+/// Ramps output cleanly back to `gain()` without changing `StreamState`.
+pub fn StreamController.unmute(mut ctrl: StreamController) {
+    ctrl.mute_state = .Unmuted
+    if ctrl.state.is_audible() {
+        ramp_to(mut ctrl.gain_fade, ctrl.target_gain, ctrl.config.fade_frames)
+    } else {
+        ramp_snap(mut ctrl.gain_fade, ctrl.target_gain)
+    }
+}
+
+/// Updates target linear gain, ramping smoothly while audible.
+pub fn StreamController.set_gain(
+    mut ctrl: StreamController,
+    gain: f32,
+) fails { StreamController.Error } {
+    if !gain.is_finite() || gain < 0.0f32 {
+        fail .InvalidGain
+    }
+    ctrl.target_gain = gain
+    if ctrl.mute_state is .Unmuted {
+        if ctrl.state.is_audible() {
+            ramp_to(mut ctrl.gain_fade, gain, ctrl.config.fade_frames)
+        } else {
+            ramp_snap(mut ctrl.gain_fade, gain)
+        }
+    }
+}
+
+/// Requests a clean drain to `Idle` (with micro-fade if `Active`).
+///
+/// If already `Draining` from an automatic idle-hold, upgrades the drain to flush unconditionally
+/// on reaching `Idle` without reading stopped-window samples. Callers halting an output callback
+/// should render through `Draining -> Idle` (or call `fault`/`recover`) before stopping ticks.
+pub fn StreamController.request_stop(mut ctrl: StreamController) {
+    ctrl.mode = .Stopping
+    if ctrl.state is .Draining && ctrl.drain_kind is .IdleHold {
+        ctrl.drain_kind = .StoppedIdleHold
+    }
+}
+
+/// Permits starting/re-priming after a prior `request_stop()`.
+///
+/// When called while stopped in `Idle` (or `Faulted`), establishes a fresh epoch via `ring.flush()`
+/// so audio queued or left in-flight during the stopped window is discarded before re-priming.
+/// When called while `Draining`, the active drain still finishes into `Idle` and flushes first.
+/// Calling `resume` while still `Active` cancels an unrendered `request_stop` without interrupting
+/// playback.
+pub fn StreamController.resume(
+    mut ctrl: StreamController,
+    ring: AudioRing,
+) -> Option<AudioRing.FlushReport> {
+    let was_stopping: bool = ctrl.mode is .Stopping
+    ctrl.mode = .Running
+    if was_stopping && (ctrl.state is .Idle || ctrl.state is .Faulted) {
+        ctrl.startup_trim = true
+        return .Some(ring.flush())
+    }
+    .None
+}
+
+priv fn clear_last_frame(mut ctrl: StreamController) {
+    for c in 0..ctrl.last_frame.len() {
+        ctrl.last_frame[c] = 0.0f32
+    }
+}
+
+priv fn last_frame_is_silent(ctrl: StreamController) -> bool {
+    let limit: f32 = ctrl.config.silence_threshold
+    for c in 0..ctrl.last_frame.len() {
+        if ctrl.last_frame[c].abs() > limit {
+            return false
+        }
+    }
+    true
+}
+
+/// Transitions any non-`Faulted` state into `Faulted` and flushes `ring` immediately.
+pub fn StreamController.fault(
+    mut ctrl: StreamController,
+    ring: AudioRing,
+) -> AudioRing.FlushReport {
+    if ctrl.state.can_transition(.Faulted) {
+        ctrl.state = .Faulted
+    }
+    ramp_snap(mut ctrl.lifecycle_fade, 0.0f32)
+    ctrl.silent_frames = 0u32
+    ctrl.priming_elapsed = 0u32
+    clear_last_frame(mut ctrl)
+    ring.flush()
+}
+
+/// Recovers a `Faulted` controller back to `Idle`, flushing `ring` so re-priming starts empty.
+/// Preserves the current stop/running mode and returns `.None` if the controller was not `Faulted`.
+pub fn StreamController.recover(
+    mut ctrl: StreamController,
+    ring: AudioRing,
+) -> Option<AudioRing.FlushReport> {
+    if !(ctrl.state is .Faulted) {
+        return .None
+    }
+    ctrl.state = .Idle
+    ctrl.startup_trim = true
+    ramp_snap(mut ctrl.lifecycle_fade, 0.0f32)
+    ctrl.silent_frames = 0u32
+    ctrl.priming_elapsed = 0u32
+    clear_last_frame(mut ctrl)
+    .Some(ring.flush())
+}
+
+priv fn zero_frames(mut out: [f32], start_frame: u32, end_frame: u32, channels: u64) {
+    let start: u64 = start_frame.to_u64() * channels
+    let end: u64 = end_frame.to_u64() * channels
+    for i in start..end {
+        out[i] = 0.0f32
+    }
+}
+
+@inline
+priv fn effective_priming_target(priming_frames: u32, render_frames: u32, ring_capacity: u32) -> u32 {
+    let want: u32 = if priming_frames > render_frames { priming_frames } else { render_frames }
+    if want > ring_capacity { ring_capacity } else { want }
+}
+
+@inline
+priv fn effective_prime_timeout(prime_timeout_frames: u32, target: u32) -> u32 {
+    let min_window: u32 = target.saturating_mul(3u32)
+    if prime_timeout_frames > min_window { prime_timeout_frames } else { min_window }
+}
+
+priv fn enter_draining(mut ctrl: StreamController, kind: DrainKind) {
+    if ctrl.state.can_transition(.Draining) {
+        ctrl.state = .Draining
+        ctrl.drain_kind = kind
+        match kind {
+            .Stop => ramp_to(mut ctrl.lifecycle_fade, 0.0f32, ctrl.config.fade_frames),
+            .IdleHold | .StoppedIdleHold => {
+                if ctrl.lifecycle_fade.current == 0.0f32 || last_frame_is_silent(ctrl) {
+                    ramp_snap(mut ctrl.lifecycle_fade, 0.0f32)
+                } else {
+                    ramp_to(mut ctrl.lifecycle_fade, 0.0f32, ctrl.config.fade_frames)
+                }
+            },
+        }
+    }
+}
+
+priv fn finish_to_idle(
+    mut ctrl: StreamController,
+    ring: AudioRing,
+    preserve_onset: bool,
+    min_keep_on_signal: u32,
+) -> u32 {
+    if ctrl.state.can_transition(.Idle) {
+        ctrl.state = .Idle
+    }
+    ctrl.startup_trim = false
+    ramp_snap(mut ctrl.lifecycle_fade, 0.0f32)
+    ctrl.silent_frames = 0u32
+    ctrl.priming_elapsed = 0u32
+    clear_last_frame(mut ctrl)
+    if preserve_onset {
+        // Automatic idle-hold never flushes unconditionally: a concurrent producer commit after
+        // the silent run is a fresh onset, not stale stopped-stream tail.
+        let avail: u32 = ring.available_frames()
+        if avail == 0u32 {
+            return 0u32
+        }
+        let scan: AudioRing.SilenceScan = discard_leading_silence_keeping(
+            ring,
+            ctrl.config.silence_threshold,
+            avail,
+            min_keep_on_signal,
+        )
+        return match scan {
+            .SignalFound { discarded } => discarded,
+            .AllSilent { discarded } => discarded,
+        }
+    }
+    let fl: AudioRing.FlushReport = ring.flush()
+    fl.discarded_frames
+}
+
+/// Consumer real-time render step: advances the lifecycle FSM, pulls audio from `ring`, applies
+/// micro-fade and gain envelopes, and writes interleaved `f32` frames into `out`.
+///
+/// Guarantees zero heap allocations, click-free underrun/start/stop/mute edges, single-quantum
+/// backlog trimming on prime, and zero stale-sample emission across stop/start cycles.
+pub fn StreamController.render_interleaved_into(
+    mut ctrl: StreamController,
+    ring: AudioRing,
+    mut out: [f32],
+) -> StreamController.Report fails { StreamController.Error } {
+    if ring.channels() != ctrl.channels {
+        clear_samples(mut out)
+        fail .ChannelMismatch { expected: ctrl.channels, actual: ring.channels() }
+    }
+    let ch_u64: u64 = ctrl.channels.to_u64()
+    let total_u64: u64 = out.len() / ch_u64
+    let total_frames: u32 = if total_u64 > std.u32.MAX.to_u64() {
+        std.u32.MAX
+    } else {
+        total_u64.to_u32()
+    }
+    // Zero any trailing partial-frame samples if caller slice was not frame-aligned.
+    for i in (total_frames.to_u64() * ch_u64)..out.len() {
+        out[i] = 0.0f32
+    }
+    if total_frames == 0u32 {
+        return StreamController.Report {
+            state: ctrl.state,
+            epoch: ring.epoch(),
+            rendered_frames: 0u32,
+            audible_frames: 0u32,
+            underrun_frames: 0u32,
+            flushed_frames: 0u32,
+        }
+    }
+
+    let frame_idx: u32 = 0u32
+    let audible_frames: u32 = 0u32
+    let underrun_frames: u32 = 0u32
+    let flushed_frames: u32 = 0u32
+
+    if ctrl.state is .Faulted {
+        zero_frames(mut out, 0u32, total_frames, ch_u64)
+        return StreamController.Report {
+            state: .Faulted,
+            epoch: ring.epoch(),
+            rendered_frames: total_frames,
+            audible_frames: 0u32,
+            underrun_frames: 0u32,
+            flushed_frames: 0u32,
+        }
+    }
+
+    let target: u32 = effective_priming_target(
+        ctrl.config.priming_frames,
+        total_frames,
+        ring.capacity_frames(),
+    )
+    let trim_startup_backlog: bool = false
+
+    if ctrl.state is .Idle {
+        let can_trim: bool = ctrl.startup_trim
+        ctrl.startup_trim = false
+        if ctrl.mode is .Stopping {
+            if ring.available_frames() > 0u32 {
+                let fl: AudioRing.FlushReport = ring.flush()
+                flushed_frames = flushed_frames.saturating_add(fl.discarded_frames)
+            }
+            zero_frames(mut out, 0u32, total_frames, ch_u64)
+            return StreamController.Report {
+                state: .Idle,
+                epoch: ring.epoch(),
+                rendered_frames: total_frames,
+                audible_frames: 0u32,
+                underrun_frames: 0u32,
+                flushed_frames,
+            }
+        }
+        let avail: u32 = ring.available_frames()
+        if avail == 0u32 {
+            zero_frames(mut out, 0u32, total_frames, ch_u64)
+            return StreamController.Report {
+                state: .Idle,
+                epoch: ring.epoch(),
+                rendered_frames: total_frames,
+                audible_frames: 0u32,
+                underrun_frames: 0u32,
+                flushed_frames: 0u32,
+            }
+        }
+        let scan: AudioRing.SilenceScan = discard_leading_silence_keeping(
+            ring,
+            ctrl.config.silence_threshold,
+            avail,
+            target,
+        )
+        match scan {
+            .AllSilent { .. } => {
+                zero_frames(mut out, 0u32, total_frames, ch_u64)
+                return StreamController.Report {
+                    state: .Idle,
+                    epoch: ring.epoch(),
+                    rendered_frames: total_frames,
+                    audible_frames: 0u32,
+                    underrun_frames: 0u32,
+                    flushed_frames: 0u32,
+                }
+            },
+            .SignalFound { .. } => {
+                ctrl.state = .Priming
+                ctrl.priming_elapsed = 0u32
+                ctrl.silent_frames = 0u32
+                trim_startup_backlog = can_trim
+            },
+        }
+    }
+
+    if ctrl.state is .Priming {
+        if ctrl.mode is .Stopping {
+            let discarded: u32 = finish_to_idle(mut ctrl, ring, false, target)
+            flushed_frames = flushed_frames.saturating_add(discarded)
+            zero_frames(mut out, 0u32, total_frames, ch_u64)
+            return StreamController.Report {
+                state: .Idle,
+                epoch: ring.epoch(),
+                rendered_frames: total_frames,
+                audible_frames: 0u32,
+                underrun_frames: 0u32,
+                flushed_frames,
+            }
+        }
+        let avail: u32 = ring.available_frames()
+        if avail >= target {
+            // Trim stale pre-start backlog only on the first render after new/resume/recover;
+            // once the consumer is polling, keep every live onset frame intact.
+            if trim_startup_backlog && avail > target {
+                let trimmed: u32 = ring.discard_oldest(avail - target)
+                flushed_frames = flushed_frames.saturating_add(trimmed)
+            }
+            ctrl.state = .Active
+            ctrl.priming_elapsed = 0u32
+            ctrl.silent_frames = 0u32
+            ramp_snap(mut ctrl.lifecycle_fade, 0.0f32)
+            ramp_to(mut ctrl.lifecycle_fade, 1.0f32, ctrl.config.fade_frames)
+            ramp_snap(mut ctrl.gain_fade, steady_gain_target(ctrl))
+        } else {
+            zero_frames(mut out, 0u32, total_frames, ch_u64)
+            ctrl.priming_elapsed = ctrl.priming_elapsed.saturating_add(total_frames)
+            let eff_timeout: u32 = effective_prime_timeout(ctrl.config.prime_timeout_frames, target)
+            if ctrl.priming_elapsed >= eff_timeout {
+                let discarded: u32 = finish_to_idle(mut ctrl, ring, false, target)
+                flushed_frames = flushed_frames.saturating_add(discarded)
+            }
+            return StreamController.Report {
+                state: ctrl.state,
+                epoch: ring.epoch(),
+                rendered_frames: total_frames,
+                audible_frames: 0u32,
+                underrun_frames: 0u32,
+                flushed_frames,
+            }
+        }
+    }
+
+    if ctrl.state is .Active {
+        if ctrl.mode is .Stopping {
+            enter_draining(mut ctrl, .Stop)
+        } else {
+            let rem: u32 = total_frames - frame_idx
+            let batch: AudioRing.ReadBatch = ring.begin_read(rem)
+            let avail: u32 = batch.frames()
+            let consumed: u32 = 0u32
+            let triggered_drain: bool = for k in 0..rem {
+                let dst_off: u64 = (frame_idx + k).to_u64() * ch_u64
+                if k < avail {
+                    // Recover smoothly if a prior underrun started ramping lifecycle_fade down.
+                    if ctrl.lifecycle_fade.target != 1.0f32 {
+                        ramp_to(mut ctrl.lifecycle_fade, 1.0f32, ctrl.config.fade_frames)
+                    }
+                    let env: f32 = ramp_next(mut ctrl.lifecycle_fade) * ramp_next(mut ctrl.gain_fade)
+                    let max_abs: f32 = 0.0f32
+                    for c in 0..ctrl.channels {
+                        let s: f32 = sanitize_sample(ring_batch_sample(ring, batch, k, c))
+                        let abs_s: f32 = s.abs()
+                        if abs_s > max_abs {
+                            max_abs = abs_s
+                        }
+                        ctrl.last_frame[c.to_u64()] = s
+                        out[dst_off + c.to_u64()] = s * env
+                    }
+                    consumed = k + 1u32
+                    audible_frames = audible_frames.saturating_add(1u32)
+                    if max_abs <= ctrl.config.silence_threshold {
+                        ctrl.silent_frames = ctrl.silent_frames.saturating_add(1u32)
+                    } else {
+                        ctrl.silent_frames = 0u32
+                    }
+                } else {
+                    // Underrun: smoothly fade last_frame down to 0.0 instead of hard-cutting.
+                    underrun_frames = underrun_frames.saturating_add(1u32)
+                    if ctrl.lifecycle_fade.target != 0.0f32 {
+                        ramp_to(mut ctrl.lifecycle_fade, 0.0f32, ctrl.config.fade_frames)
+                    }
+                    let life: f32 = ramp_next(mut ctrl.lifecycle_fade)
+                    let gain: f32 = ramp_next(mut ctrl.gain_fade)
+                    let env: f32 = life * gain
+                    for c in 0..ctrl.channels {
+                        out[dst_off + c.to_u64()] = ctrl.last_frame[c.to_u64()] * env
+                    }
+                    if life == 0.0f32 {
+                        clear_last_frame(mut ctrl)
+                    } else {
+                        audible_frames = audible_frames.saturating_add(1u32)
+                    }
+                    ctrl.silent_frames = ctrl.silent_frames.saturating_add(1u32)
+                }
+                if ctrl.silent_frames >= ctrl.config.idle_hold_frames {
+                    let _ = ring.commit_read_prefix(batch, consumed)
+                    frame_idx = frame_idx + k + 1u32
+                    enter_draining(mut ctrl, .IdleHold)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !triggered_drain {
+                let _ = ring.commit_read(batch)
+                frame_idx = total_frames
+            }
+        }
+    }
+
+    if ctrl.state is .Draining && frame_idx < total_frames {
+        let fade_rem: u32 = ctrl.lifecycle_fade.remaining
+        let rem: u32 = total_frames - frame_idx
+        let drain_now: u32 = if rem < fade_rem { rem } else { fade_rem }
+        if drain_now > 0u32 {
+            match ctrl.drain_kind {
+                .Stop => {
+                    let batch: AudioRing.ReadBatch = ring.begin_read(drain_now)
+                    let avail: u32 = batch.frames()
+                    for k in 0..drain_now {
+                        let env: f32 = ramp_next(mut ctrl.lifecycle_fade) * ramp_next(mut ctrl.gain_fade)
+                        let dst_off: u64 = (frame_idx + k).to_u64() * ch_u64
+                        for c in 0..ctrl.channels {
+                            let raw: f32 = if k < avail {
+                                let s: f32 = sanitize_sample(ring_batch_sample(ring, batch, k, c))
+                                ctrl.last_frame[c.to_u64()] = s
+                                s
+                            } else {
+                                ctrl.last_frame[c.to_u64()]
+                            }
+                            out[dst_off + c.to_u64()] = raw * env
+                        }
+                        audible_frames = audible_frames.saturating_add(1u32)
+                    }
+                    let _ = ring.commit_read(batch)
+                },
+                .IdleHold | .StoppedIdleHold => {
+                    // Never read fresh or stopped-window samples during an idle-hold fade.
+                    for k in 0..drain_now {
+                        let env: f32 = ramp_next(mut ctrl.lifecycle_fade) * ramp_next(mut ctrl.gain_fade)
+                        let dst_off: u64 = (frame_idx + k).to_u64() * ch_u64
+                        for c in 0..ctrl.channels {
+                            out[dst_off + c.to_u64()] = ctrl.last_frame[c.to_u64()] * env
+                        }
+                        audible_frames = audible_frames.saturating_add(1u32)
+                    }
+                },
+            }
+            frame_idx = frame_idx + drain_now
+        }
+        if ctrl.lifecycle_fade.remaining == 0u32 {
+            let preserve_onset: bool = ctrl.drain_kind is .IdleHold
+            let discarded: u32 = finish_to_idle(mut ctrl, ring, preserve_onset, target)
+            flushed_frames = flushed_frames.saturating_add(discarded)
+            if frame_idx < total_frames {
+                zero_frames(mut out, frame_idx, total_frames, ch_u64)
+            }
+        }
+    } else if ctrl.state is .Draining && ctrl.lifecycle_fade.remaining == 0u32 {
+        let preserve_onset: bool = ctrl.drain_kind is .IdleHold
+        let discarded: u32 = finish_to_idle(mut ctrl, ring, preserve_onset, target)
+        flushed_frames = flushed_frames.saturating_add(discarded)
+    }
+
+    StreamController.Report {
+        state: ctrl.state,
+        epoch: ring.epoch(),
+        rendered_frames: total_frames,
+        audible_frames,
+        underrun_frames,
+        flushed_frames,
+    }
+}
