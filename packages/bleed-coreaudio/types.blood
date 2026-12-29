@@ -1,0 +1,443 @@
+namespace bleed.coreaudio
+
+/// Default silent-input callback delta (~1 s at 48 kHz / 128 frames) observed while the target app
+/// reports active audio output before diagnosing possible missing System Audio Recording permission.
+pub const DEFAULT_SILENT_PERMISSION_CALLBACKS: u64 = 375u64
+
+/// Maximum single-callback scratch capacity pre-allocated for a real-time `RtBridge`.
+pub const MAX_RT_QUANTUM_FRAMES: u32 = 4096u32
+
+/// Stable Core Audio `DeviceUID` (`kAudioDevicePropertyDeviceUID`).
+///
+/// Ephemeral `AudioDeviceID` numbers change across reboots and re-plugs and are never stored
+/// on public device snapshots or route specifications.
+@derive(Eq, Hash, Ord, Show)
+pub struct DeviceUid {
+    priv raw: str,
+}
+
+/// Core Audio device transport classification (`kAudioDevicePropertyTransportType`).
+@derive(Copy, Eq, Hash, Show)
+pub enum TransportKind {
+    BuiltIn,
+    Usb,
+    Pci,
+    Thunderbolt,
+    Avb,
+    Bluetooth,
+    Hdmi,
+    DisplayPort,
+    AirPlay,
+    Aggregate,
+    Virtual,
+    Other,
+}
+
+/// Continuous or discrete nominal sample-rate range in Hz.
+@derive(Copy, Eq, Show)
+pub struct SampleRateRange {
+    pub min_hz: f64,
+    pub max_hz: f64,
+}
+
+/// Supported hardware I/O buffer frame-size range (`kAudioDevicePropertyBufferFrameSizeRange`).
+@derive(Copy, Eq, Show)
+pub struct BufferFrameRange {
+    pub min_frames: u32,
+    pub max_frames: u32,
+}
+
+/// Direction of a hardware audio channel.
+@derive(Copy, Eq, Hash, Show)
+pub enum ChannelDirection {
+    Input,
+    Output,
+}
+
+/// Hardware channel metadata with 0-based `index` matching `bleed.core.ChannelMap`.
+@derive(Eq, Show)
+pub struct ChannelInfo {
+    pub index: u16,
+    pub name: str,
+    pub has_hardware_name: bool,
+}
+
+/// Snapshot of a Core Audio device keyed by stable `DeviceUid`.
+@derive(Eq, Show)
+pub struct AudioDevice {
+    pub uid: DeviceUid,
+    pub name: str,
+    pub transport: TransportKind,
+    pub nominal_sample_rate: f64,
+    pub sample_rate_ranges: Vec<SampleRateRange>,
+    pub buffer_frames: u32,
+    pub buffer_frame_range: BufferFrameRange,
+    pub input_channels: Vec<ChannelInfo>,
+    pub output_channels: Vec<ChannelInfo>,
+}
+
+/// Running macOS audio process reported by `kAudioHardwarePropertyProcessObjectList`.
+@derive(Eq, Show)
+pub struct AudioProcess {
+    pub pid: i32,
+    pub bundle_id: Option<str>,
+    pub is_running_output: bool,
+    pub is_running_input: bool,
+}
+
+/// Playback behavior of the tapped app on macOS's main system output (`CATapMuteBehavior`).
+///
+/// Use `MutedWhenTapped` (default when muting on main output) so stopping or crashing Bleed
+/// restores the app's audio cleanly instead of stranding it muted.
+@derive(Copy, Eq, Hash, Show)
+pub enum TapMuteBehavior {
+    /// Tap audio while leaving the app audible on the main system output (`CATapUnmuted = 0`).
+    Unmuted,
+    /// Hard-mute the app on the main system output (`CATapMuted = 1`).
+    Muted,
+    /// Mute on main output only while Bleed actively reads the tap (`CATapMutedWhenTapped = 2`).
+    MutedWhenTapped,
+}
+
+/// Channel layout requested from `CATapDescription`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TapFormat {
+    Stereo,
+    Mono,
+}
+
+/// Whether macOS 26+ `CATapDescription.bundleIDs` / `processRestoreEnabled` is supported.
+@derive(Copy, Eq, Hash, Show)
+pub enum BundleTapSupport {
+    Native,
+    PidFallback,
+}
+
+/// Whether a macOS 26+ bundle-ID tap should auto-restore across app quit/relaunch cycles.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProcessRestore {
+    Enabled,
+    Disabled,
+}
+
+/// Process selection target for a direct Process Tap route.
+@derive(Eq, Show)
+pub enum TapTarget {
+    BundleId { bundle_id: str },
+    Pid { pid: i32 },
+    SystemAudio,
+}
+
+/// Resolved macOS tap strategy: native `bundleIDs` + `processRestoreEnabled` on macOS 26+,
+/// PID discovery fallback on macOS 15.x, or global system audio capture (excluding Bleed itself).
+@derive(Eq, Show)
+pub enum TapStrategy {
+    NativeBundleId { bundle_id: str, process_restore: bool, initial_pids: Vec<i32> },
+    ProcessDiscovery { pids: Vec<i32> },
+    GlobalSystem { excluded_pid: i32 },
+}
+
+/// Specification for a direct `App -> Physical Output` Core Audio Process Tap route.
+@derive(Eq, Show)
+pub struct DirectRouteSpec {
+    pub target: TapTarget,
+    pub output_device_uid: DeviceUid,
+    pub output_channels: bleed.core.ChannelMap,
+    pub mute_behavior: TapMuteBehavior = .Unmuted,
+    pub tap_format: TapFormat = .Stereo,
+    pub process_restore: ProcessRestore = .Enabled,
+    pub preferred_buffer_frames: u32 = 128u32,
+    pub stream_config: bleed.core.StreamConfig = bleed.core.StreamConfig {},
+    pub ring_frames: u32 = 4096u32,
+}
+
+/// System Audio Recording permission diagnosis (`NSAudioCaptureUsageDescription`).
+///
+/// `AudioHardwareCreateProcessTap` may succeed (`noErr`) while emitting digital zeros when
+/// permission is missing; `PossiblyDenied` captures that silent-tap condition over an active
+/// observation window without mistaking pre-playback silence for denial.
+@derive(Copy, Eq, Show)
+pub enum PermissionState {
+    Unknown,
+    Granted,
+    PossiblyDenied { silent_callbacks: u64 },
+}
+
+/// Errors returned by Core Audio discovery, validation, Process Tap setup, and route lifecycle.
+@derive(Eq, Show)
+pub enum Error {
+    EmptyDeviceUid,
+    EmptyBundleId,
+    InvalidPid { pid: i32 },
+    SelfTapDisallowed { pid: i32 },
+    DeviceNotFound { uid: str },
+    NotPhysicalDevice { uid: str },
+    NoOutputChannels { uid: str },
+    ChannelMapOutOfRange { max_channel: u16, device_channels: u16 },
+    ProcessNotFound { target: str },
+    InvalidGain,
+    InvalidRingCapacity { frames: u32 },
+    InvalidStreamConfig { detail: str },
+    UnsupportedStreamFormat { detail: str },
+    CoreAudio { operation: str, os_status: i32 },
+    ObjcUnavailable { symbol: str },
+    RtBridgeUnavailable,
+}
+
+pub fn DeviceUid.new(move raw: str) -> DeviceUid fails { Error } {
+    if raw.len() == 0u64 {
+        fail .EmptyDeviceUid
+    }
+    DeviceUid { raw }
+}
+
+@inline
+pub fn DeviceUid.as_str(uid: DeviceUid) -> view str {
+    uid.raw
+}
+
+@inline
+pub fn BufferFrameRange.clamp(range: BufferFrameRange, requested: u32) -> u32 {
+    if range.min_frames == 0u32 && range.max_frames == 0u32 {
+        return requested
+    }
+    let lo: u32 = if range.min_frames == 0u32 { 1u32 } else { range.min_frames }
+    let hi: u32 = if range.max_frames < lo { lo } else { range.max_frames }
+    if requested < lo {
+        lo
+    } else if requested > hi {
+        hi
+    } else {
+        requested
+    }
+}
+
+@inline
+pub fn AudioDevice.input_channel_count(device: AudioDevice) -> u16 {
+    device.input_channels.len().to_u16()
+}
+
+@inline
+pub fn AudioDevice.output_channel_count(device: AudioDevice) -> u16 {
+    device.output_channels.len().to_u16()
+}
+
+/// Whether this device represents physical hardware rather than a virtual or aggregate device.
+@inline
+pub fn AudioDevice.is_physical(device: AudioDevice) -> bool {
+    match device.transport {
+        .Virtual | .Aggregate => false,
+        .BuiltIn
+        | .Usb
+        | .Pci
+        | .Thunderbolt
+        | .Avb
+        | .Bluetooth
+        | .Hdmi
+        | .DisplayPort
+        | .AirPlay
+        | .Other => true,
+    }
+}
+
+/// Returns the 0-based channel label for `dir` and `index`, if within the device's channel count.
+pub fn AudioDevice.channel_name(
+    device: AudioDevice,
+    dir: ChannelDirection,
+    index: u16,
+) -> Option<view str> {
+    let idx: u64 = index.to_u64()
+    match dir {
+        .Input => {
+            if idx < device.input_channels.len() {
+                .Some(device.input_channels[idx].name)
+            } else {
+                .None
+            }
+        },
+        .Output => {
+            if idx < device.output_channels.len() {
+                .Some(device.output_channels[idx].name)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+@inline
+pub fn TapMuteBehavior.to_raw(behavior: TapMuteBehavior) -> i64 {
+    match behavior {
+        .Unmuted => 0i64,
+        .Muted => 1i64,
+        .MutedWhenTapped => 2i64,
+    }
+}
+
+@inline
+pub fn TapMuteBehavior.from_raw(raw: i64) -> Option<TapMuteBehavior> {
+    if raw == 0i64 {
+        .Some(.Unmuted)
+    } else if raw == 1i64 {
+        .Some(.Muted)
+    } else if raw == 2i64 {
+        .Some(.MutedWhenTapped)
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn TapFormat.channels(format: TapFormat) -> u16 {
+    match format {
+        .Stereo => 2u16,
+        .Mono => 1u16,
+    }
+}
+
+/// Actionable diagnostic message when System Audio Recording permission appears possibly denied.
+pub fn PermissionState.guidance(state: PermissionState) -> Option<str> {
+    match state {
+        .Unknown | .Granted => .None,
+        .PossiblyDenied { .. } => .Some(
+            "Tap received only digital silence while the target app reported active audio output; System Audio Recording permission (NSAudioCaptureUsageDescription) may be missing in System Settings -> Privacy & Security -> Screen & System Audio Recording.",
+        ),
+    }
+}
+
+/// Fallback 1-based human label when a Core Audio driver omits `kAudioObjectPropertyElementName`.
+pub fn fallback_channel_name(dir: ChannelDirection, index: u16) -> str {
+    let one_based: u32 = index.to_u32() + 1u32
+    match dir {
+        .Input => "In ${one_based}",
+        .Output => "Out ${one_based}",
+    }
+}
+
+/// Maps a Core Audio `kAudioDevicePropertyTransportType` FourCC to `TransportKind`.
+pub fn transport_kind_from_fourcc(code: u32) -> TransportKind {
+    if code == 0x626C_746Eu32 {
+        .BuiltIn
+    } else if code == 0x7573_6220u32 {
+        .Usb
+    } else if code == 0x7063_6920u32 {
+        .Pci
+    } else if code == 0x7468_756Eu32 {
+        .Thunderbolt
+    } else if code == 0x6561_7662u32 {
+        .Avb
+    } else if code == 0x626C_7565u32 || code == 0x626C_6561u32 {
+        .Bluetooth
+    } else if code == 0x6864_6D69u32 {
+        .Hdmi
+    } else if code == 0x6470_7274u32 {
+        .DisplayPort
+    } else if code == 0x6169_7270u32 {
+        .AirPlay
+    } else if code == 0x6772_7570u32 || code == 0x6667_7270u32 {
+        // 'grup' (kAudioDeviceTransportTypeAggregate) and 'fgrp' (kAudioDeviceTransportTypeAutoAggregate)
+        .Aggregate
+    } else if code == 0x7669_7274u32 {
+        .Virtual
+    } else {
+        .Other
+    }
+}
+
+/// Resolves macOS 26+ native `bundleIDs` / `processRestoreEnabled` vs macOS 15.x PID discovery,
+/// preventing self-tapping (by PID or host bundle ID) and recording `self_pid` for global
+/// system-audio exclusion.
+pub fn select_tap_strategy(
+    target: TapTarget,
+    process_restore: ProcessRestore,
+    bundle_support: BundleTapSupport,
+    self_pid: i32,
+    self_bundle_id: Option<str>,
+    processes: [AudioProcess],
+) -> TapStrategy fails { Error } {
+    match target {
+        .SystemAudio => {
+            if self_pid <= 0i32 {
+                fail .InvalidPid { pid: self_pid }
+            }
+            .GlobalSystem { excluded_pid: self_pid }
+        },
+        .Pid { pid } => {
+            if pid <= 0i32 {
+                fail .InvalidPid { pid }
+            }
+            if pid == self_pid {
+                fail .SelfTapDisallowed { pid }
+            }
+            let found: bool = false
+            for i in 0..processes.len() {
+                if processes[i].pid == pid {
+                    found = true
+                }
+            }
+            if !found {
+                fail .ProcessNotFound { target: "pid:${pid}" }
+            }
+            .ProcessDiscovery { pids: [pid] }
+        },
+        .BundleId { bundle_id } => {
+            if bundle_id.len() == 0u64 {
+                fail .EmptyBundleId
+            }
+            if self_bundle_id is .Some(own_bid) {
+                if own_bid == bundle_id {
+                    fail .SelfTapDisallowed { pid: self_pid }
+                }
+            }
+            let matching: Vec<i32> = []
+            for i in 0..processes.len() {
+                if processes[i].bundle_id is .Some(b) {
+                    if b == bundle_id {
+                        if processes[i].pid == self_pid {
+                            fail .SelfTapDisallowed { pid: self_pid }
+                        }
+                        matching.push(processes[i].pid)
+                    }
+                }
+            }
+            if bundle_support is .Native {
+                return .NativeBundleId {
+                    bundle_id: bundle_id.clone(),
+                    process_restore: process_restore is .Enabled,
+                    initial_pids: move matching,
+                }
+            }
+            if matching.len() == 0u64 {
+                fail .ProcessNotFound { target: bundle_id.clone() }
+            }
+            .ProcessDiscovery { pids: move matching }
+        },
+    }
+}
+
+/// Diagnoses System Audio Recording permission over the delta from `baseline` (snapshotted when
+/// the target app began outputting audio) to `current`.
+pub fn diagnose_permission(
+    baseline: RouteMetrics,
+    current: RouteMetrics,
+    target_running_output: bool,
+    silent_callback_threshold: u64,
+) -> PermissionState {
+    if current.non_silent_callbacks > 0u64 {
+        return .Granted
+    }
+    let threshold: u64 = if silent_callback_threshold == 0u64 {
+        DEFAULT_SILENT_PERMISSION_CALLBACKS
+    } else {
+        silent_callback_threshold
+    }
+    let delta_silent: u64 = if current.silent_input_callbacks >= baseline.silent_input_callbacks {
+        current.silent_input_callbacks - baseline.silent_input_callbacks
+    } else {
+        0u64
+    }
+    if target_running_output && delta_silent >= threshold {
+        return .PossiblyDenied { silent_callbacks: delta_silent }
+    }
+    .Unknown
+}

@@ -1,0 +1,72 @@
+Package {
+    name: "bleed.coreaudio"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bleed.core", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "AudioObjectHasProperty",
+            "AudioObjectGetPropertyDataSize",
+            "AudioObjectGetPropertyData",
+            "AudioObjectSetPropertyData",
+            "AudioHardwareCreateProcessTap",
+            "AudioHardwareDestroyProcessTap",
+            "AudioHardwareCreateAggregateDevice",
+            "AudioHardwareDestroyAggregateDevice",
+            "AudioDeviceCreateIOProcID",
+            "AudioDeviceDestroyIOProcID",
+            "AudioDeviceStart",
+            "AudioDeviceStop",
+            "CFRelease",
+            "CFStringGetLength",
+            "CFStringGetMaximumSizeForEncoding",
+            "CFStringGetCString",
+            "getpid",
+            "usleep",
+            "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop",
+            "objc_release",
+            "sel_registerName",
+            "CATapDescription",
+            "NSString",
+            "NSNumber",
+            "NSMutableArray",
+            "NSMutableDictionary",
+            "NSUUID",
+            "NSBundle",
+            "alloc",
+            "initStereoMixdownOfProcesses:",
+            "initMonoMixdownOfProcesses:",
+            "initStereoGlobalTapButExcludeProcesses:",
+            "initMonoGlobalTapButExcludeProcesses:",
+            "setName:",
+            "setPrivate:",
+            "isPrivate",
+            "setMuteBehavior:",
+            "isMuted",
+            "setBundleIDs:",
+            "setProcessRestoreEnabled:",
+            "isProcessRestoreEnabled",
+            "instancesRespondToSelector:",
+            "stringWithUTF8String:",
+            "numberWithUnsignedInt:",
+            "numberWithBool:",
+            "arrayWithCapacity:",
+            "addObject:",
+            "dictionaryWithCapacity:",
+            "setObject:forKey:",
+            "UUID",
+            "UUIDString",
+            "mainBundle",
+            "bundleIdentifier",
+            "bleed_coreaudio_io_proc",
+            "calloc",
+            "free",
+        ]
+        macos: Link {
+            frameworks: ["CoreAudio", "CoreFoundation", "Foundation"]
+        }
+    }
+}

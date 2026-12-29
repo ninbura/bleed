@@ -1,0 +1,624 @@
+namespace bleed.coreaudio
+
+/// Lock-free snapshot of real-time route health, zero-glitch FSM state, and tap signal presence.
+@derive(Eq, Show)
+pub struct RouteMetrics {
+    pub callbacks: u64,
+    pub non_silent_callbacks: u64,
+    /// Callbacks that delivered `> 0` input tap frames where every sample was digital zero (`0.0`).
+    pub silent_input_callbacks: u64,
+    pub input_frames: u64,
+    pub output_frames: u64,
+    pub overrun_frames: u64,
+    pub underrun_frames: u64,
+    pub flushed_frames: u64,
+    pub stream_state: bleed.core.StreamState,
+    pub epoch: u32,
+    pub peak_level: f32,
+    pub mute_state: bleed.core.MuteState,
+    pub gain: f32,
+}
+
+/// Lock-free control and telemetry atomics shared between the control plane and RT IOProc thread.
+///
+/// Zero locks, zero heap allocations, and zero blocking syscalls on either side.
+pub struct RouteTelemetry {
+    priv desired_muted: std.sync.Atomic<u32>,
+    priv desired_gain_bits: std.sync.Atomic<u32>,
+    priv desired_stop: std.sync.Atomic<u32>,
+    priv callbacks: std.sync.Atomic<u64>,
+    priv non_silent_callbacks: std.sync.Atomic<u64>,
+    priv silent_input_callbacks: std.sync.Atomic<u64>,
+    priv input_frames: std.sync.Atomic<u64>,
+    priv output_frames: std.sync.Atomic<u64>,
+    priv overrun_frames: std.sync.Atomic<u64>,
+    priv underrun_frames: std.sync.Atomic<u64>,
+    priv flushed_frames: std.sync.Atomic<u64>,
+    priv stream_state: std.sync.Atomic<u32>,
+    priv epoch: std.sync.Atomic<u32>,
+    priv peak_bits: std.sync.Atomic<u32>,
+    priv applied_muted: std.sync.Atomic<u32>,
+    priv applied_gain_bits: std.sync.Atomic<u32>,
+    priv stop_drained: std.sync.Atomic<u32>,
+}
+
+priv fn encode_stream_state(state: bleed.core.StreamState) -> u32 {
+    match state {
+        .Idle => 0u32,
+        .Priming => 1u32,
+        .Active => 2u32,
+        .Draining => 3u32,
+        .Faulted => 4u32,
+    }
+}
+
+priv fn decode_stream_state(raw: u32) -> bleed.core.StreamState {
+    if raw == 1u32 {
+        .Priming
+    } else if raw == 2u32 {
+        .Active
+    } else if raw == 3u32 {
+        .Draining
+    } else if raw == 4u32 {
+        .Faulted
+    } else {
+        .Idle
+    }
+}
+
+pub fn RouteTelemetry.new() -> RouteTelemetry {
+    let one_bits: u32 = 1.0f32.to_bits()
+    RouteTelemetry {
+        desired_muted: std.sync.Atomic.new(0u32),
+        desired_gain_bits: std.sync.Atomic.new(one_bits),
+        desired_stop: std.sync.Atomic.new(0u32),
+        callbacks: std.sync.Atomic.new(0u64),
+        non_silent_callbacks: std.sync.Atomic.new(0u64),
+        silent_input_callbacks: std.sync.Atomic.new(0u64),
+        input_frames: std.sync.Atomic.new(0u64),
+        output_frames: std.sync.Atomic.new(0u64),
+        overrun_frames: std.sync.Atomic.new(0u64),
+        underrun_frames: std.sync.Atomic.new(0u64),
+        flushed_frames: std.sync.Atomic.new(0u64),
+        stream_state: std.sync.Atomic.new(0u32),
+        epoch: std.sync.Atomic.new(0u32),
+        peak_bits: std.sync.Atomic.new(0u32),
+        applied_muted: std.sync.Atomic.new(0u32),
+        applied_gain_bits: std.sync.Atomic.new(one_bits),
+        stop_drained: std.sync.Atomic.new(0u32),
+    }
+}
+
+@inline
+pub fn RouteTelemetry.set_muted(telemetry: RouteTelemetry, muted: bool) {
+    telemetry.desired_muted.store(if muted { 1u32 } else { 0u32 }, .Release)
+}
+
+@inline
+priv fn store_validated_gain(telemetry: RouteTelemetry, gain: f32) {
+    telemetry.desired_gain_bits.store(gain.to_bits(), .Release)
+}
+
+@inline
+pub fn RouteTelemetry.set_stop_requested(telemetry: RouteTelemetry, stopping: bool) {
+    if !stopping {
+        telemetry.stop_drained.store(0u32, .Release)
+    }
+    telemetry.desired_stop.store(if stopping { 1u32 } else { 0u32 }, .Release)
+}
+
+@inline
+priv fn is_stop_drained(telemetry: RouteTelemetry) -> bool {
+    telemetry.stop_drained.load(.Acquire) != 0u32
+}
+
+pub fn RouteTelemetry.snapshot(telemetry: RouteTelemetry) -> RouteMetrics {
+    let muted_raw: u32 = telemetry.applied_muted.load(.Acquire)
+    let gain_raw: u32 = telemetry.applied_gain_bits.load(.Acquire)
+    let peak_raw: u32 = telemetry.peak_bits.load(.Acquire)
+    RouteMetrics {
+        callbacks: telemetry.callbacks.load(.Acquire),
+        non_silent_callbacks: telemetry.non_silent_callbacks.load(.Acquire),
+        silent_input_callbacks: telemetry.silent_input_callbacks.load(.Acquire),
+        input_frames: telemetry.input_frames.load(.Acquire),
+        output_frames: telemetry.output_frames.load(.Acquire),
+        overrun_frames: telemetry.overrun_frames.load(.Acquire),
+        underrun_frames: telemetry.underrun_frames.load(.Acquire),
+        flushed_frames: telemetry.flushed_frames.load(.Acquire),
+        stream_state: decode_stream_state(telemetry.stream_state.load(.Acquire)),
+        epoch: telemetry.epoch.load(.Acquire),
+        peak_level: std.f32.from_bits(peak_raw),
+        mute_state: if muted_raw != 0u32 { .Muted } else { .Unmuted },
+        gain: std.f32.from_bits(gain_raw),
+    }
+}
+
+/// Real-time audio bridge pairing a Process Tap input stream to a physical output device through
+/// `bleed-core`'s lock-free `AudioRing`, `StreamController`, and `ChannelMap` router.
+///
+/// Linear because it holds a shared `RouteTelemetry` handle; release via `RtBridge.release`.
+/// All buffers (`ring`, `in_scratch`, `render_scratch`, `out_scratch`) are allocated once in
+/// `RtBridge.new`; `process_quantum` and the live IOProc share the exact same chunked hot path
+/// with zero heap allocations, locks, syscalls, or logging.
+pub linear struct RtBridge {
+    priv ring: bleed.core.AudioRing,
+    priv controller: bleed.core.StreamController,
+    priv tap_channels: u16,
+    priv output_channels: u16,
+    priv channel_map: bleed.core.ChannelMap,
+    priv tap_input_buffer_offset: u32,
+    priv max_quantum_frames: u32,
+    priv in_scratch: Vec<f32>,
+    priv render_scratch: Vec<f32>,
+    priv out_scratch: Vec<f32>,
+    priv telemetry: std.sync.Shared<RouteTelemetry>,
+    priv last_muted: bool,
+    priv last_gain_bits: u32,
+    priv last_stopping: bool,
+}
+
+pub fn RtBridge.new(
+    tap_channels: u16,
+    output_channels: u16,
+    move channel_map: bleed.core.ChannelMap,
+    ring_frames: u32,
+    stream_config: bleed.core.StreamConfig,
+    max_quantum_frames: u32,
+    move telemetry: std.sync.Shared<RouteTelemetry>,
+) -> RtBridge fails { Error } {
+    if tap_channels == 0u16 || tap_channels > bleed.core.MAX_CHANNELS {
+        std.sync.Shared.release(move telemetry)
+        fail .InvalidStreamConfig { detail: "invalid tap channel count" }
+    }
+    if output_channels == 0u16 || output_channels > bleed.core.MAX_CHANNELS {
+        std.sync.Shared.release(move telemetry)
+        fail .NoOutputChannels { uid: "" }
+    }
+    if !channel_map.fits_device(output_channels) {
+        let max_ch: u16 = channel_map.max_channel()
+        std.sync.Shared.release(move telemetry)
+        fail .ChannelMapOutOfRange {
+            max_channel: max_ch,
+            device_channels: output_channels,
+        }
+    }
+    let ring_res: Result<bleed.core.AudioRing, Error> = try {
+        .Ok(bleed.core.AudioRing.new(ring_frames, tap_channels)?)
+    } catch {
+        bleed.core.AudioRing.Error.EmptyCapacity => .Err(.InvalidRingCapacity { frames: ring_frames }),
+        bleed.core.AudioRing.Error.InvalidChannels { .. } => .Err(.InvalidStreamConfig { detail: "invalid ring channels" }),
+        bleed.core.AudioRing.Error.CapacityTooLarge { frames, .. } => .Err(.InvalidRingCapacity { frames }),
+    }
+    let ring: bleed.core.AudioRing = match ring_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            std.sync.Shared.release(move telemetry)
+            fail err
+        },
+    }
+    let ctrl_res: Result<bleed.core.StreamController, Error> = try {
+        .Ok(bleed.core.StreamController.new(tap_channels, ring.capacity_frames(), stream_config)?)
+    } catch {
+        bleed.core.StreamController.Error.InvalidChannels { .. } => .Err(.InvalidStreamConfig { detail: "invalid controller channels" }),
+        bleed.core.StreamController.Error.ChannelMismatch { .. } => .Err(.InvalidStreamConfig { detail: "channel mismatch" }),
+        bleed.core.StreamController.Error.InvalidPrimingFrames { .. } => .Err(.InvalidStreamConfig { detail: "invalid priming_frames" }),
+        bleed.core.StreamController.Error.InvalidFadeFrames { .. } => .Err(.InvalidStreamConfig { detail: "invalid fade_frames" }),
+        bleed.core.StreamController.Error.InvalidSilenceThreshold => .Err(.InvalidStreamConfig { detail: "invalid silence_threshold" }),
+        bleed.core.StreamController.Error.InvalidIdleHoldFrames => .Err(.InvalidStreamConfig { detail: "invalid idle_hold_frames" }),
+        bleed.core.StreamController.Error.InvalidPrimeTimeoutFrames => .Err(.InvalidStreamConfig { detail: "invalid prime_timeout_frames" }),
+        bleed.core.StreamController.Error.InvalidGain => .Err(.InvalidGain),
+    }
+    let controller: bleed.core.StreamController = match ctrl_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sync.Shared.release(move telemetry)
+            fail err
+        },
+    }
+    let clamped_quantum: u32 = if max_quantum_frames == 0u32 {
+        512u32
+    } else if max_quantum_frames > MAX_RT_QUANTUM_FRAMES {
+        MAX_RT_QUANTUM_FRAMES
+    } else {
+        max_quantum_frames
+    }
+    let tap_samples: u64 = clamped_quantum.to_u64() * tap_channels.to_u64()
+    let out_samples: u64 = clamped_quantum.to_u64() * output_channels.to_u64()
+    RtBridge {
+        ring,
+        controller,
+        tap_channels,
+        output_channels,
+        channel_map,
+        tap_input_buffer_offset: 0u32,
+        max_quantum_frames: clamped_quantum,
+        in_scratch: Vec.filled(tap_samples, 0.0f32),
+        render_scratch: Vec.filled(tap_samples, 0.0f32),
+        out_scratch: Vec.filled(out_samples, 0.0f32),
+        telemetry: move telemetry,
+        last_muted: false,
+        last_gain_bits: 1.0f32.to_bits(),
+        last_stopping: false,
+    }
+}
+
+pub fn RtBridge.release(move bridge: RtBridge) {
+    let RtBridge {
+        ring,
+        controller,
+        tap_channels,
+        output_channels,
+        channel_map,
+        tap_input_buffer_offset,
+        max_quantum_frames,
+        in_scratch,
+        render_scratch,
+        out_scratch,
+        telemetry,
+        last_muted,
+        last_gain_bits,
+        last_stopping,
+    } = bridge
+    let _ = ring
+    let _ = controller
+    let _ = tap_channels
+    let _ = output_channels
+    let _ = channel_map
+    let _ = tap_input_buffer_offset
+    let _ = max_quantum_frames
+    let _ = in_scratch
+    let _ = render_scratch
+    let _ = out_scratch
+    let _ = last_muted
+    let _ = last_gain_bits
+    let _ = last_stopping
+    std.sync.Shared.release(move telemetry)
+}
+
+@inline
+pub fn RtBridge.tap_channels(bridge: RtBridge) -> u16 {
+    bridge.tap_channels
+}
+
+@inline
+pub fn RtBridge.output_channels(bridge: RtBridge) -> u16 {
+    bridge.output_channels
+}
+
+@inline
+pub fn RtBridge.max_quantum_frames(bridge: RtBridge) -> u32 {
+    bridge.max_quantum_frames
+}
+
+@inline
+pub fn RtBridge.tap_input_buffer_offset(bridge: RtBridge) -> u32 {
+    bridge.tap_input_buffer_offset
+}
+
+@inline
+pub fn RtBridge.set_tap_input_buffer_offset(mut bridge: RtBridge, offset: u32) {
+    bridge.tap_input_buffer_offset = offset
+}
+
+@inline
+pub fn RtBridge.metrics(bridge: RtBridge) -> RouteMetrics {
+    std.sync.Shared.with<RouteTelemetry, RouteMetrics>(bridge.telemetry, { tel =>
+        tel.snapshot()
+    })
+}
+
+priv fn sync_rt_controls(mut bridge: RtBridge) {
+    let (want_muted, want_gain_bits, want_stop): (bool, u32, bool) = std.sync.Shared.with<RouteTelemetry, (bool, u32, bool)>(
+        bridge.telemetry,
+        { tel =>
+            (
+                tel.desired_muted.load(.Acquire) != 0u32,
+                tel.desired_gain_bits.load(.Acquire),
+                tel.desired_stop.load(.Acquire) != 0u32,
+            )
+        },
+    )
+
+    if want_muted != bridge.last_muted {
+        if want_muted {
+            bridge.controller.mute()
+        } else {
+            bridge.controller.unmute()
+        }
+        bridge.last_muted = want_muted
+        std.sync.Shared.with<RouteTelemetry, ()>(bridge.telemetry, { tel =>
+            tel.applied_muted.store(if want_muted { 1u32 } else { 0u32 }, .Release)
+        })
+    }
+
+    if want_gain_bits != bridge.last_gain_bits {
+        let gain: f32 = std.f32.from_bits(want_gain_bits)
+        let ok: bool = try {
+            bridge.controller.set_gain(gain)?
+            true
+        } catch {
+            bleed.core.StreamController.Error.InvalidGain => false,
+            bleed.core.StreamController.Error.InvalidChannels { .. } => false,
+            bleed.core.StreamController.Error.ChannelMismatch { .. } => false,
+            bleed.core.StreamController.Error.InvalidPrimingFrames { .. } => false,
+            bleed.core.StreamController.Error.InvalidFadeFrames { .. } => false,
+            bleed.core.StreamController.Error.InvalidSilenceThreshold => false,
+            bleed.core.StreamController.Error.InvalidIdleHoldFrames => false,
+            bleed.core.StreamController.Error.InvalidPrimeTimeoutFrames => false,
+        }
+        if ok {
+            bridge.last_gain_bits = want_gain_bits
+            std.sync.Shared.with<RouteTelemetry, ()>(bridge.telemetry, { tel =>
+                tel.applied_gain_bits.store(want_gain_bits, .Release)
+            })
+        }
+    }
+
+    if want_stop != bridge.last_stopping {
+        if want_stop {
+            bridge.controller.request_stop()
+        } else {
+            let fl: Option<bleed.core.AudioRing.FlushReport> = bridge.controller.resume(bridge.ring)
+            if fl is .Some(rep) {
+                if rep.discarded_frames > 0u32 {
+                    std.sync.Shared.with<RouteTelemetry, ()>(bridge.telemetry, { tel =>
+                        let _ = tel.flushed_frames.fetch_add(rep.discarded_frames.to_u64(), .Relaxed)
+                    })
+                }
+            }
+        }
+        bridge.last_stopping = want_stop
+        if !want_stop {
+            std.sync.Shared.with<RouteTelemetry, ()>(bridge.telemetry, { tel =>
+                tel.stop_drained.store(0u32, .Release)
+            })
+        }
+    }
+}
+
+priv fn measure_peak_abs(samples: [f32]) -> f32 {
+    let peak: f32 = 0.0f32
+    for i in 0..samples.len() {
+        let s: f32 = samples[i]
+        if s.is_finite() {
+            let a: f32 = s.abs()
+            if a > peak {
+                peak = a
+            }
+        }
+    }
+    peak
+}
+
+priv fn publish_rt_telemetry(
+    telemetry: std.sync.Shared<RouteTelemetry>,
+    peak: f32,
+    in_frames: u64,
+    out_frames: u64,
+    overrun: u64,
+    underrun: u64,
+    flushed: u64,
+    state: bleed.core.StreamState,
+    epoch: u32,
+    drained_stop: bool,
+) {
+    let state_code: u32 = encode_stream_state(state)
+    let peak_bits: u32 = peak.to_bits()
+    std.sync.Shared.with<RouteTelemetry, ()>(telemetry, { tel =>
+        let _ = tel.callbacks.fetch_add(1u64, .Relaxed)
+        if in_frames > 0u64 {
+            if peak > 0.0f32 {
+                let _ = tel.non_silent_callbacks.fetch_add(1u64, .Relaxed)
+            } else {
+                let _ = tel.silent_input_callbacks.fetch_add(1u64, .Relaxed)
+            }
+            let _ = tel.input_frames.fetch_add(in_frames, .Relaxed)
+        }
+        if out_frames > 0u64 {
+            let _ = tel.output_frames.fetch_add(out_frames, .Relaxed)
+        }
+        if overrun > 0u64 {
+            let _ = tel.overrun_frames.fetch_add(overrun, .Relaxed)
+        }
+        if underrun > 0u64 {
+            let _ = tel.underrun_frames.fetch_add(underrun, .Relaxed)
+        }
+        if flushed > 0u64 {
+            let _ = tel.flushed_frames.fetch_add(flushed, .Relaxed)
+        }
+        tel.stream_state.store(state_code, .Release)
+        tel.epoch.store(epoch, .Release)
+        tel.peak_bits.store(peak_bits, .Release)
+        if drained_stop {
+            tel.stop_drained.store(1u32, .Release)
+        }
+    })
+}
+
+@derive(Copy)
+priv struct ChunkStats {
+    priv peak: f32,
+    priv in_frames: u64,
+    priv out_frames: u64,
+    priv overrun: u64,
+    priv underrun: u64,
+    priv flushed: u64,
+    priv state: bleed.core.StreamState,
+    priv epoch: u32,
+}
+
+/// Canonical scratch-backed real-time chunk shared by `RtBridge.process_quantum` (tests / Memory)
+/// and `bleed_coreaudio_io_proc` (live Core Audio RT thread).
+priv fn process_scratch_chunk(mut bridge: RtBridge, in_frames: u32, out_frames: u32) -> ChunkStats {
+    let tap_ch: u64 = bridge.tap_channels.to_u64()
+    let out_ch: u64 = bridge.output_channels.to_u64()
+    let max_f: u32 = bridge.max_quantum_frames
+    let eff_in: u32 = if in_frames < max_f { in_frames } else { max_f }
+    let eff_out: u32 = if out_frames < max_f { out_frames } else { max_f }
+    let in_len: u64 = eff_in.to_u64() * tap_ch
+    let out_len: u64 = eff_out.to_u64() * out_ch
+
+    let peak: f32 = if in_len > 0u64 {
+        measure_peak_abs(bridge.in_scratch[0..in_len])
+    } else {
+        0.0f32
+    }
+    let overrun: u64 = 0u64
+    if in_len > 0u64 {
+        match bridge.ring.push_interleaved(bridge.in_scratch[0..in_len]) {
+            .Written { dropped, .. } => {
+                overrun = dropped.to_u64()
+            },
+            .EpochReset => {},
+        }
+    }
+
+    let tap_out_len: u64 = eff_out.to_u64() * tap_ch
+    let rep: bleed.core.StreamController.Report = try {
+        bridge.controller.render_interleaved_into(
+            bridge.ring,
+            mut bridge.render_scratch[0..tap_out_len],
+        )?
+    } catch {
+        bleed.core.StreamController.Error.InvalidChannels { .. }
+        | bleed.core.StreamController.Error.ChannelMismatch { .. }
+        | bleed.core.StreamController.Error.InvalidPrimingFrames { .. }
+        | bleed.core.StreamController.Error.InvalidFadeFrames { .. }
+        | bleed.core.StreamController.Error.InvalidSilenceThreshold
+        | bleed.core.StreamController.Error.InvalidIdleHoldFrames
+        | bleed.core.StreamController.Error.InvalidPrimeTimeoutFrames
+        | bleed.core.StreamController.Error.InvalidGain => {
+            bleed.core.clear_samples(mut bridge.render_scratch[0..tap_out_len])
+            bleed.core.StreamController.Report {
+                state: .Faulted,
+                epoch: bridge.ring.epoch(),
+                rendered_frames: eff_out,
+                audible_frames: 0u32,
+                underrun_frames: 0u32,
+                flushed_frames: 0u32,
+            }
+        },
+    }
+    let _ = try {
+        bleed.core.route_interleaved_into(
+            bridge.render_scratch[0..tap_out_len],
+            bridge.tap_channels,
+            bridge.channel_map,
+            bridge.output_channels,
+            1.0f32,
+            mut bridge.out_scratch[0..out_len],
+        )?
+    } catch {
+        bleed.core.MixError.InvalidChannels { .. }
+        | bleed.core.MixError.MapExceedsDevice { .. }
+        | bleed.core.MixError.InvalidGain => {
+            bleed.core.clear_samples(mut bridge.out_scratch[0..out_len])
+            0u32
+        },
+    }
+
+    ChunkStats {
+        peak,
+        in_frames: eff_in.to_u64(),
+        out_frames: rep.rendered_frames.to_u64(),
+        overrun,
+        underrun: rep.underrun_frames.to_u64(),
+        flushed: rep.flushed_frames.to_u64(),
+        state: rep.state,
+        epoch: rep.epoch,
+    }
+}
+
+/// Real-time audio hot path: drives `process_scratch_chunk` in `<= max_quantum_frames` chunks
+/// (identical push-then-render chunking to the live Core Audio IOProc).
+///
+/// Zero heap allocations, zero locks, zero blocking syscalls, zero logging.
+pub fn RtBridge.process_quantum(
+    mut bridge: RtBridge,
+    in_interleaved: [f32],
+    in_frames: u32,
+    mut out_interleaved: [f32],
+    out_frames: u32,
+) {
+    sync_rt_controls(mut bridge)
+
+    let tap_ch: u64 = bridge.tap_channels.to_u64()
+    let out_ch: u64 = bridge.output_channels.to_u64()
+    let avail_in_frames: u32 = (in_interleaved.len() / tap_ch).to_u32()
+    let eff_in_frames: u32 = if in_frames < avail_in_frames { in_frames } else { avail_in_frames }
+    let avail_out_frames: u32 = (out_interleaved.len() / out_ch).to_u32()
+    let eff_out_frames: u32 = if out_frames < avail_out_frames { out_frames } else { avail_out_frames }
+
+    let max_chunk: u32 = bridge.max_quantum_frames
+    let total_steps: u32 = if eff_out_frames > eff_in_frames { eff_out_frames } else { eff_in_frames }
+    let cb_peak: f32 = 0.0f32
+    let cb_in: u64 = 0u64
+    let cb_out: u64 = 0u64
+    let cb_overrun: u64 = 0u64
+    let cb_underrun: u64 = 0u64
+    let cb_flushed: u64 = 0u64
+    let cb_state: bleed.core.StreamState = bridge.controller.state()
+    let cb_epoch: u32 = bridge.ring.epoch()
+
+    let done: u32 = 0u32
+    while done < total_steps {
+        let rem: u32 = total_steps - done
+        let step: u32 = if rem < max_chunk { rem } else { max_chunk }
+
+        let chunk_in: u32 = if done < eff_in_frames {
+            let in_rem: u32 = eff_in_frames - done
+            if step < in_rem { step } else { in_rem }
+        } else {
+            0u32
+        }
+        let chunk_out: u32 = if done < eff_out_frames {
+            let out_rem: u32 = eff_out_frames - done
+            if step < out_rem { step } else { out_rem }
+        } else {
+            0u32
+        }
+
+        if chunk_in > 0u32 {
+            let src_start: u64 = done.to_u64() * tap_ch
+            let samples: u64 = chunk_in.to_u64() * tap_ch
+            for i in 0..samples {
+                bridge.in_scratch[i] = in_interleaved[src_start + i]
+            }
+        }
+
+        let st: ChunkStats = process_scratch_chunk(mut bridge, chunk_in, chunk_out)
+        if st.peak > cb_peak {
+            cb_peak = st.peak
+        }
+        cb_in += st.in_frames
+        cb_out += st.out_frames
+        cb_overrun += st.overrun
+        cb_underrun += st.underrun
+        cb_flushed += st.flushed
+        cb_state = st.state
+        cb_epoch = st.epoch
+
+        if chunk_out > 0u32 {
+            let dst_start: u64 = done.to_u64() * out_ch
+            let samples: u64 = chunk_out.to_u64() * out_ch
+            for i in 0..samples {
+                out_interleaved[dst_start + i] = bridge.out_scratch[i]
+            }
+        }
+
+        done += step
+    }
+
+    publish_rt_telemetry(
+        bridge.telemetry,
+        cb_peak,
+        cb_in,
+        cb_out,
+        cb_overrun,
+        cb_underrun,
+        cb_flushed,
+        cb_state,
+        cb_epoch,
+        bridge.last_stopping && !cb_state.is_audible(),
+    )
+}

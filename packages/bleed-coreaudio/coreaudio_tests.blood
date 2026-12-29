@@ -1,0 +1,825 @@
+namespace bleed.coreaudio
+
+priv fn make_channels(dir: ChannelDirection, count: u16, custom_prefix: Option<str>) -> Vec<ChannelInfo> {
+    let out: Vec<ChannelInfo> = Vec.with_capacity(count.to_u64())
+    for i in 0..count {
+        let info: ChannelInfo = match custom_prefix {
+            .Some(prefix) => ChannelInfo {
+                index: i,
+                name: "${prefix} ${i.to_u32() + 1u32}",
+                has_hardware_name: true,
+            },
+            .None => ChannelInfo {
+                index: i,
+                name: fallback_channel_name(dir, i),
+                has_hardware_name: false,
+            },
+        }
+        out.push(move info)
+    }
+    out
+}
+
+priv fn make_interface_64ch() -> AudioDevice fails { Error } {
+    AudioDevice {
+        uid: DeviceUid.new("com.example.interface-64ch")?,
+        name: "Interface 64ch",
+        transport: .Pci,
+        nominal_sample_rate: 48000.0f64,
+        sample_rate_ranges: [
+            SampleRateRange { min_hz: 44100.0f64, max_hz: 44100.0f64 },
+            SampleRateRange { min_hz: 48000.0f64, max_hz: 48000.0f64 },
+            SampleRateRange { min_hz: 96000.0f64, max_hz: 96000.0f64 },
+        ],
+        buffer_frames: 128u32,
+        buffer_frame_range: BufferFrameRange { min_frames: 32u32, max_frames: 2048u32 },
+        input_channels: make_channels(.Input, 64u16, .Some("Line In")),
+        output_channels: make_channels(.Output, 64u16, .Some("Line Out")),
+    }
+}
+
+priv fn make_virtual_device() -> AudioDevice fails { Error } {
+    AudioDevice {
+        uid: DeviceUid.new("com.example.virtual-2ch")?,
+        name: "Virtual Bus 2ch",
+        transport: .Virtual,
+        nominal_sample_rate: 48000.0f64,
+        sample_rate_ranges: [SampleRateRange { min_hz: 48000.0f64, max_hz: 48000.0f64 }],
+        buffer_frames: 256u32,
+        buffer_frame_range: BufferFrameRange { min_frames: 64u32, max_frames: 1024u32 },
+        input_channels: make_channels(.Input, 2u16, .None),
+        output_channels: make_channels(.Output, 2u16, .None),
+    }
+}
+
+priv fn make_aggregate_device() -> AudioDevice fails { Error } {
+    AudioDevice {
+        uid: DeviceUid.new("com.example.aggregate-temp")?,
+        name: "Private Aggregate",
+        transport: .Aggregate,
+        nominal_sample_rate: 48000.0f64,
+        sample_rate_ranges: [SampleRateRange { min_hz: 48000.0f64, max_hz: 48000.0f64 }],
+        buffer_frames: 128u32,
+        buffer_frame_range: BufferFrameRange { min_frames: 32u32, max_frames: 512u32 },
+        input_channels: [],
+        output_channels: make_channels(.Output, 2u16, .None),
+    }
+}
+
+priv fn fill_stereo_tone(mut buf: [f32], frames: u32, left: f32, right: f32) {
+    for f in 0..frames.to_u64() {
+        buf[f * 2u64] = left
+        buf[f * 2u64 + 1u64] = right
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_rt_quantum_zero_alloc(
+    mut bridge: RtBridge,
+    in_buf: [f32],
+    in_frames: u32,
+    mut out_buf: [f32],
+    out_frames: u32,
+) {
+    bridge.process_quantum(in_buf, in_frames, mut out_buf, out_frames)
+}
+
+test "DeviceUid rejects empty string and TransportKind classifies physical vs virtual devices" {
+    let empty_err: bool = try {
+        let _ = DeviceUid.new("")?
+        false
+    } catch {
+        Error.EmptyDeviceUid => true,
+        _ => ?,
+    }
+    assert empty_err
+
+    let uid: DeviceUid = DeviceUid.new("BuiltInSpeakerDevice")?
+    assert uid.as_str() == "BuiltInSpeakerDevice"
+
+    assert transport_kind_from_fourcc(0x626C_746Eu32) == .BuiltIn
+    assert transport_kind_from_fourcc(0x7573_6220u32) == .Usb
+    assert transport_kind_from_fourcc(0x7063_6920u32) == .Pci
+    assert transport_kind_from_fourcc(0x7468_756Eu32) == .Thunderbolt
+    assert transport_kind_from_fourcc(0x6561_7662u32) == .Avb
+    assert transport_kind_from_fourcc(0x626C_7565u32) == .Bluetooth
+    assert transport_kind_from_fourcc(0x6772_7570u32) == .Aggregate
+    assert transport_kind_from_fourcc(0x6667_7270u32) == .Aggregate
+    assert transport_kind_from_fourcc(0x7669_7274u32) == .Virtual
+    assert transport_kind_from_fourcc(0u32) == .Other
+
+    let phys: AudioDevice = make_interface_64ch()?
+    let virt: AudioDevice = make_virtual_device()?
+    let agg: AudioDevice = make_aggregate_device()?
+    assert phys.is_physical()
+    assert !virt.is_physical()
+    assert !agg.is_physical()
+    assert phys.channel_name(.Output, 16u16) == .Some("Line Out 17")
+    assert phys.channel_name(.Output, 64u16) is .None
+    assert virt.channel_name(.Output, 0u16) == .Some("Out 1")
+    assert virt.channel_name(.Input, 1u16) == .Some("In 2")
+}
+
+test "TapMuteBehavior encodes and decodes Apple CATapMuteBehavior constants" {
+    assert TapMuteBehavior.Unmuted.to_raw() == 0i64
+    assert TapMuteBehavior.Muted.to_raw() == 1i64
+    assert TapMuteBehavior.MutedWhenTapped.to_raw() == 2i64
+    assert TapMuteBehavior.from_raw(0i64) == .Some(.Unmuted)
+    assert TapMuteBehavior.from_raw(1i64) == .Some(.Muted)
+    assert TapMuteBehavior.from_raw(2i64) == .Some(.MutedWhenTapped)
+    assert TapMuteBehavior.from_raw(99i64) is .None
+}
+
+test "select_tap_strategy handles native bundleIDs, PID fallback, and self-PID exclusion" {
+    let self_pid: i32 = 9001i32
+    let procs: Vec<AudioProcess> = [
+        AudioProcess {
+            pid: 4201i32,
+            bundle_id: .Some("com.example.player"),
+            is_running_output: true,
+            is_running_input: false,
+        },
+        AudioProcess {
+            pid: 4202i32,
+            bundle_id: .Some("com.example.player"),
+            is_running_output: false,
+            is_running_input: false,
+        },
+        AudioProcess {
+            pid: self_pid,
+            bundle_id: .Some("com.example.bleed"),
+            is_running_output: true,
+            is_running_input: false,
+        },
+    ]
+
+    // GlobalSystem always records Bleed's own PID for exclusion to prevent feedback loops.
+    let global: TapStrategy = select_tap_strategy(
+        .SystemAudio,
+        .Enabled,
+        .Native,
+        self_pid,
+        .Some("com.example.bleed-host"),
+        procs.view_of(),
+    )?
+    assert global == .GlobalSystem { excluded_pid: self_pid }
+
+    // Tapping Bleed's own PID directly is rejected.
+    let self_rejected: bool = try {
+        let _ = select_tap_strategy(
+            .Pid { pid: self_pid },
+            .Enabled,
+            .Native,
+            self_pid,
+            .Some("com.example.bleed-host"),
+            procs.view_of(),
+        )?
+        false
+    } catch {
+        Error.SelfTapDisallowed { pid } => pid == self_pid,
+        _ => ?,
+    }
+    assert self_rejected
+
+    // Tapping Bleed's own bundle ID via HAL process match OR host bundle ID is rejected.
+    let self_bundle_rejected: bool = try {
+        let _ = select_tap_strategy(
+            .BundleId { bundle_id: "com.example.bleed" },
+            .Enabled,
+            .Native,
+            self_pid,
+            .None,
+            procs.view_of(),
+        )?
+        false
+    } catch {
+        Error.SelfTapDisallowed { pid } => pid == self_pid,
+        _ => ?,
+    }
+    assert self_bundle_rejected
+
+    let host_bundle_rejected: bool = try {
+        let _ = select_tap_strategy(
+            .BundleId { bundle_id: "com.example.bleed-host" },
+            .Enabled,
+            .Native,
+            self_pid,
+            .Some("com.example.bleed-host"),
+            [],
+        )?
+        false
+    } catch {
+        Error.SelfTapDisallowed { pid } => pid == self_pid,
+        _ => ?,
+    }
+    assert host_bundle_rejected
+
+    // macOS 26+ native bundleIDs works even before the app launches.
+    let native_future: TapStrategy = select_tap_strategy(
+        .BundleId { bundle_id: "com.example.not-running-yet" },
+        .Enabled,
+        .Native,
+        self_pid,
+        .Some("com.example.bleed-host"),
+        procs.view_of(),
+    )?
+    assert native_future == .NativeBundleId {
+        bundle_id: "com.example.not-running-yet",
+        process_restore: true,
+        initial_pids: [],
+    }
+
+    // macOS 26+ native bundleIDs includes currently running PIDs as initial_pids.
+    let native_running: TapStrategy = select_tap_strategy(
+        .BundleId { bundle_id: "com.example.player" },
+        .Disabled,
+        .Native,
+        self_pid,
+        .Some("com.example.bleed-host"),
+        procs.view_of(),
+    )?
+    assert native_running == .NativeBundleId {
+        bundle_id: "com.example.player",
+        process_restore: false,
+        initial_pids: [4201i32, 4202i32],
+    }
+
+    // macOS 15.x PID fallback resolves running PIDs and rejects absent bundle IDs.
+    let fallback_ok: TapStrategy = select_tap_strategy(
+        .BundleId { bundle_id: "com.example.player" },
+        .Enabled,
+        .PidFallback,
+        self_pid,
+        .Some("com.example.bleed-host"),
+        procs.view_of(),
+    )?
+    assert fallback_ok == .ProcessDiscovery { pids: [4201i32, 4202i32] }
+
+    let fallback_missing: bool = try {
+        let _ = select_tap_strategy(
+            .BundleId { bundle_id: "com.example.not-running-yet" },
+            .Enabled,
+            .PidFallback,
+            self_pid,
+            .Some("com.example.bleed-host"),
+            procs.view_of(),
+        )?
+        false
+    } catch {
+        Error.ProcessNotFound { .. } => true,
+        _ => ?,
+    }
+    assert fallback_missing
+}
+
+test "diagnose_permission uses delta since baseline so pre-playback silence does not false-positive" {
+    let baseline: RouteMetrics = RouteMetrics {
+        callbacks: 500u64,
+        non_silent_callbacks: 0u64,
+        silent_input_callbacks: 500u64,
+        input_frames: 64000u64,
+        output_frames: 64000u64,
+        overrun_frames: 0u64,
+        underrun_frames: 0u64,
+        flushed_frames: 0u64,
+        stream_state: .Idle,
+        epoch: 0u32,
+        peak_level: 0.0f32,
+        mute_state: .Unmuted,
+        gain: 1.0f32,
+    }
+    // Just after the target starts playing, delta is 0 -> still Unknown despite 500 prior silent callbacks.
+    assert diagnose_permission(baseline, baseline, true, 16u64) == .Unknown
+
+    // Target not playing even with 20 new silent callbacks -> Unknown.
+    let after_20: RouteMetrics = RouteMetrics {
+        callbacks: 520u64,
+        silent_input_callbacks: 520u64,
+        ..baseline
+    }
+    assert diagnose_permission(baseline, after_20, false, 16u64) == .Unknown
+
+    // Target playing + delta >= threshold -> PossiblyDenied with actionable guidance.
+    let possibly: PermissionState = diagnose_permission(baseline, after_20, true, 16u64)
+    assert possibly == .PossiblyDenied { silent_callbacks: 20u64 }
+    let .Some(msg) = possibly.guidance() else {
+        assert false
+        return
+    }
+    assert msg.len() > 20u64
+
+    // Any non-silent callback immediately yields Granted.
+    let live: RouteMetrics = RouteMetrics {
+        non_silent_callbacks: 1u64,
+        ..after_20
+    }
+    let granted: PermissionState = diagnose_permission(baseline, live, true, 16u64)
+    assert granted == .Granted
+    assert granted.guidance() is .None
+}
+
+test "AudioSystem.Stub reports empty devices and rejects route to missing DeviceUid" {
+    provide { AudioSystem.Stub } {
+        assert AudioSystem.list_devices()?.len() == 0u64
+        assert AudioSystem.list_processes()?.len() == 0u64
+        assert AudioSystem.default_output_uid()? is .None
+        assert AudioSystem.default_input_uid()? is .None
+        let uid: DeviceUid = DeviceUid.new("missing-device")?
+        let spec: DirectRouteSpec = DirectRouteSpec {
+            target: .SystemAudio,
+            output_device_uid: move uid,
+            output_channels: bleed.core.ChannelMap.contiguous(0u16, 2u16)?,
+        }
+        let missing: bool = try {
+            let route: DirectRoute = start_direct_route(move spec)?
+            let _ = route.stop()?
+            false
+        } catch {
+            Error.DeviceNotFound { .. } => true,
+            _ => ?,
+        }
+        assert missing
+    }
+}
+
+test "start_direct_route rejects non-physical virtual and aggregate outputs" {
+    let mem: MemoryAudio = MemoryAudio.new()
+    defer mem.release()
+    let virt: AudioDevice = make_virtual_device()?
+    let virt_uid: DeviceUid = virt.uid.clone()
+    mem.add_device(move virt)
+
+    provide { AudioSystem.Memory(mem) } {
+        let spec: DirectRouteSpec = DirectRouteSpec {
+            target: .SystemAudio,
+            output_device_uid: move virt_uid,
+            output_channels: bleed.core.ChannelMap.contiguous(0u16, 2u16)?,
+        }
+        let rejected: bool = try {
+            let route: DirectRoute = start_direct_route(move spec)?
+            let _ = route.stop()?
+            false
+        } catch {
+            Error.NotPhysicalDevice { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "AudioSystem.Memory routes tapped audio to exact 64ch channels with zero stale bursts on stop/resume" {
+    let mem: MemoryAudio = MemoryAudio.new()
+    defer mem.release()
+
+    let iface: AudioDevice = make_interface_64ch()?
+    let iface_uid: DeviceUid = iface.uid.clone()
+    mem.add_device(move iface)
+    mem.add_device(make_virtual_device()?)
+    mem.add_device(make_aggregate_device()?)
+    mem.set_default_output(.Some(iface_uid.clone()))
+    mem.add_process(AudioProcess {
+        pid: 777i32,
+        bundle_id: .Some("com.example.synth"),
+        is_running_output: true,
+        is_running_input: false,
+    })
+
+    provide { AudioSystem.Memory(mem) } {
+        // Physical device filter excludes virtual and aggregate entries.
+        let physical: Vec<AudioDevice> = list_physical_devices()?
+        assert physical.len() == 1u64
+        assert physical[0u64].uid == iface_uid
+        assert AudioSystem.default_output_uid()? == .Some(iface_uid.clone())
+
+        // Start route mapping stereo app tap onto channels 16..18 with MutedWhenTapped.
+        let cfg: bleed.core.StreamConfig = bleed.core.StreamConfig {
+            priming_frames: 64u32,
+            fade_frames: 16u32,
+            silence_threshold: 0.00001f32,
+            idle_hold_frames: 512u32,
+            prime_timeout_frames: 256u32,
+        }
+        let spec: DirectRouteSpec = DirectRouteSpec {
+            target: .BundleId { bundle_id: "com.example.synth" },
+            output_device_uid: iface_uid.clone(),
+            output_channels: bleed.core.ChannelMap.contiguous(16u16, 2u16)?,
+            mute_behavior: .MutedWhenTapped,
+            tap_format: .Stereo,
+            preferred_buffer_frames: 64u32,
+            stream_config: cfg,
+            ring_frames: 1024u32,
+        }
+        let route: DirectRoute = start_direct_route(move spec)?
+        assert route.mute_behavior() == .MutedWhenTapped
+        assert route.plan().buffer_frames == 64u32
+
+        let recs: Vec<MemoryRouteRecord> = mem.route_records()
+        assert recs.len() == 1u64
+        assert recs[0u64].open
+        let slot_id: u64 = recs[0u64].slot_id
+
+        // 1. Pump 16 silent callbacks with active input frames -> PossiblyDenied relative to baseline.
+        let baseline: RouteMetrics = route.metrics()
+        let zero_in: Vec<f32> = Vec.filled(128u64, 0.0f32)
+        let out_buf: Vec<f32> = Vec.filled(64u64 * 64u64, 9.0f32)
+        // Zero-input callbacks must not count as silent tap input callbacks.
+        assert mem.pump_quantum(slot_id, zero_in.view_of(), 0u32, mut out_buf[0..out_buf.len()], 64u32)
+        assert route.metrics().silent_input_callbacks == 0u64
+
+        for _ in 0..16u32 {
+            assert mem.pump_quantum(slot_id, zero_in.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+        }
+        assert route.permission_state(baseline, true, 16u64) == .PossiblyDenied { silent_callbacks: 16u64 }
+
+        // 2. Pump real stereo audio (L = 0.5, R = -0.25) -> Permission flips to Granted,
+        //    audio lands ONLY on channels 16 & 17, and all other 62 channels are strictly 0.0.
+        let tone_a: Vec<f32> = Vec.filled(128u64, 0.0f32)
+        fill_stereo_tone(mut tone_a[0..tone_a.len()], 64u32, 0.5f32, -0.25f32)
+        assert mem.pump_quantum(slot_id, tone_a.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+        assert route.permission_state(baseline, true, 16u64) == .Granted
+        assert route.metrics().stream_state == .Active
+        let f32_off: u64 = 32u64 * 64u64
+        assert (out_buf[f32_off + 16u64] - 0.5f32).abs() < 0.001f32
+        assert (out_buf[f32_off + 17u64] - (-0.25f32)).abs() < 0.001f32
+        for c in 0..64u64 {
+            if c != 16u64 && c != 17u64 {
+                assert out_buf[f32_off + c] == 0.0f32
+            }
+        }
+
+        // 3. Stop, pump while stopped (drains + flushes stale tone_a), then resume with tone_b:
+        //    epoch advances and zero stale tone_a samples appear after resume.
+        let epoch_before: u32 = route.metrics().epoch
+        route.request_stop()
+        assert mem.pump_quantum(slot_id, tone_a.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+        assert route.metrics().stream_state == .Idle
+        assert route.metrics().epoch > epoch_before
+
+        route.resume()
+        let tone_b: Vec<f32> = Vec.filled(128u64, 0.0f32)
+        fill_stereo_tone(mut tone_b[0..tone_b.len()], 64u32, 0.8f32, 0.8f32)
+        assert mem.pump_quantum(slot_id, tone_b.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+        for f in 0..64u64 {
+            assert out_buf[f * 64u64 + 17u64] >= 0.0f32
+        }
+        assert (out_buf[32u64 * 64u64 + 16u64] - 0.8f32).abs() < 0.001f32
+
+        // 4. Gain and mute lock-free controls take effect on RT thread.
+        let gain_res: Result<(), Error> = try {
+            route.set_gain(0.5f32)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        assert gain_res is .Ok
+        assert mem.pump_quantum(slot_id, tone_b.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+        assert (out_buf[48u64 * 64u64 + 16u64] - 0.4f32).abs() < 0.001f32
+        route.mute()
+        assert mem.pump_quantum(slot_id, tone_b.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+        assert out_buf[48u64 * 64u64 + 16u64] == 0.0f32
+
+        let final_metrics: RouteMetrics = route.stop()?
+        assert final_metrics.callbacks >= 21u64
+        let after: Vec<MemoryRouteRecord> = mem.route_records()
+        assert !after[0u64].open
+    }
+}
+
+test "AudioSystem.Memory propagates CoreAudio open failures cleanly without leaking bridge" {
+    let mem: MemoryAudio = MemoryAudio.new()
+    defer mem.release()
+    let iface: AudioDevice = make_interface_64ch()?
+    let uid: DeviceUid = iface.uid.clone()
+    mem.add_device(move iface)
+    mem.set_fail_open_status(.Some(-50i32))
+
+    provide { AudioSystem.Memory(mem) } {
+        let spec: DirectRouteSpec = DirectRouteSpec {
+            target: .SystemAudio,
+            output_device_uid: move uid,
+            output_channels: bleed.core.ChannelMap.contiguous(0u16, 2u16)?,
+        }
+        let failed: bool = try {
+            let route: DirectRoute = start_direct_route(move spec)?
+            let _ = route.stop()?
+            false
+        } catch {
+            Error.CoreAudio { os_status, .. } => os_status == -50i32,
+            _ => ?,
+        }
+        assert failed
+        assert mem.route_records().len() == 0u64
+    }
+}
+
+test "RtBridge.process_quantum runs with zero heap allocations across active, mute, stop, and chunked quanta" {
+    let ch_map: bleed.core.ChannelMap = bleed.core.ChannelMap.contiguous(2u16, 2u16)?
+    let tel: std.sync.Shared<RouteTelemetry> = std.sync.Shared.new(RouteTelemetry.new())
+    let tel_ctrl: std.sync.Shared<RouteTelemetry> = std.sync.Shared.share(tel)
+    defer std.sync.Shared.release(move tel_ctrl)
+    let cfg: bleed.core.StreamConfig = bleed.core.StreamConfig {
+        priming_frames: 64u32,
+        fade_frames: 16u32,
+        silence_threshold: 0.00001f32,
+        idle_hold_frames: 512u32,
+        prime_timeout_frames: 256u32,
+    }
+    let bridge: RtBridge = RtBridge.new(
+        2u16,
+        8u16,
+        move ch_map,
+        1024u32,
+        cfg,
+        64u32,
+        move tel,
+    )?
+    let in_buf: Vec<f32> = Vec.filled(256u64, 0.0f32)
+    fill_stereo_tone(mut in_buf[0..in_buf.len()], 128u32, 0.6f32, -0.4f32)
+    let out_buf: Vec<f32> = Vec.filled(128u64 * 8u64, 0.0f32)
+
+    // Warm active + oversized chunked quantum (128 > max_quantum_frames=64), mute, stop/resume.
+    run_rt_quantum_zero_alloc(mut bridge, in_buf.view_of(), 128u32, mut out_buf[0..out_buf.len()], 128u32)
+    std.sync.Shared.with<RouteTelemetry, ()>(tel_ctrl, { t =>
+        t.set_muted(true)
+    })
+    run_rt_quantum_zero_alloc(mut bridge, in_buf.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+    std.sync.Shared.with<RouteTelemetry, ()>(tel_ctrl, { t =>
+        t.set_muted(false)
+        t.set_stop_requested(true)
+    })
+    run_rt_quantum_zero_alloc(mut bridge, in_buf.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+    std.sync.Shared.with<RouteTelemetry, ()>(tel_ctrl, { t =>
+        t.set_stop_requested(false)
+    })
+    run_rt_quantum_zero_alloc(mut bridge, in_buf.view_of(), 64u32, mut out_buf[0..out_buf.len()], 64u32)
+
+    let m: RouteMetrics = bridge.metrics()
+    assert m.callbacks == 4u64
+    assert m.non_silent_callbacks == 4u64
+    assert m.stream_state == .Active
+    bridge.release()
+}
+
+test "live macOS Core Audio enumerates devices, processes, and verifies CATapDescription selectors" {
+    provide { Hal, Objc, AudioSystem.Live } {
+        let devices: Vec<AudioDevice> = AudioSystem.list_devices()?
+        for i in 0..devices.len() {
+            assert devices[i].uid.as_str().len() > 0u64
+            assert devices[i].name.len() > 0u64
+            for c in 0..devices[i].output_channels.len() {
+                assert devices[i].output_channels[c].index == c.to_u16()
+                assert devices[i].output_channels[c].name.len() > 0u64
+            }
+            for c in 0..devices[i].input_channels.len() {
+                assert devices[i].input_channels[c].index == c.to_u16()
+                assert devices[i].input_channels[c].name.len() > 0u64
+            }
+        }
+        if devices.len() > 0u64 {
+            with_autorelease_pool() {
+                let resolved_id: u32 = resolve_device_id_by_uid(devices[0u64].uid)?
+                assert resolved_id != K_AUDIO_OBJECT_UNKNOWN
+            }?
+        }
+        let _ = AudioSystem.default_output_uid()?
+        let _ = AudioSystem.default_input_uid()?
+        let _ = AudioSystem.list_processes()?
+        let self_pid: i32 = AudioSystem.current_pid()
+        assert self_pid > 0i32
+        let _ = AudioSystem.current_bundle_id()
+
+        // Verify CATapDescription Obj-C selector round-trip (`setMuteBehavior:` / `isMuted`,
+        // `setPrivate:` / `isPrivate`, and conditional macOS 26+ `bundleIDs` / `processRestoreEnabled`).
+        let supports_native: bool = AudioSystem.supports_bundle_id_tap()
+        with_autorelease_pool() {
+            if translate_pid_to_process_object(self_pid) is .Some {
+                let global_plan: ResolvedRoutePlan = ResolvedRoutePlan {
+                    output_device_uid: DeviceUid.new("test-uid")?,
+                    output_device_name: "Test Output",
+                    sample_rate: 48000.0f64,
+                    buffer_frames: 128u32,
+                    tap_channels: 2u16,
+                    output_channels: 2u16,
+                    tap_strategy: .GlobalSystem { excluded_pid: self_pid },
+                }
+                let global_desc: ObjcOwned = build_tap_description(global_plan, .MutedWhenTapped, .Stereo)?
+                defer release_objc(move global_desc)
+                let gref: ObjcRef = objc_as_ref(global_desc)
+                assert Objc.tap_is_private(gref) != 0u8
+                assert Objc.tap_is_muted(gref) == TapMuteBehavior.MutedWhenTapped.to_raw()
+                Objc.tap_set_mute_behavior(gref, TapMuteBehavior.Unmuted.to_raw())
+                assert Objc.tap_is_muted(gref) == TapMuteBehavior.Unmuted.to_raw()
+            }
+
+            if supports_native {
+                let native_plan: ResolvedRoutePlan = ResolvedRoutePlan {
+                    output_device_uid: DeviceUid.new("test-uid")?,
+                    output_device_name: "Test Output",
+                    sample_rate: 48000.0f64,
+                    buffer_frames: 128u32,
+                    tap_channels: 2u16,
+                    output_channels: 2u16,
+                    tap_strategy: .NativeBundleId {
+                        bundle_id: "com.example.bleed-test",
+                        process_restore: true,
+                        initial_pids: [],
+                    },
+                }
+                let native_desc: ObjcOwned = build_tap_description(native_plan, .MutedWhenTapped, .Stereo)?
+                defer release_objc(move native_desc)
+                let nref: ObjcRef = objc_as_ref(native_desc)
+                assert Objc.tap_is_private(nref) != 0u8
+                assert Objc.tap_is_muted(nref) == TapMuteBehavior.MutedWhenTapped.to_raw()
+                assert Objc.tap_is_process_restore(nref) != 0u8
+            }
+        }?
+    }
+}
+
+priv extern service TestAlloc {
+    fn calloc(count: u64, size: u64) -> Option<std.ffi.MutPtr<u8>> = "calloc"
+    fn free(ptr: std.ffi.MutPtr<u8>) = "free"
+}
+
+priv fn alloc_zeroed(bytes: u64) -> std.ffi.MutPtr<u8> needs { TestAlloc } {
+    match TestAlloc.calloc(1u64, bytes) {
+        .Some(p) => p,
+        .None => std.ffi.MutPtr.null<u8>(),
+    }
+}
+
+priv fn write_abl_header(abl: std.ffi.MutPtr<u8>, num_bufs: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(abl.raw()).write(num_bufs)
+}
+
+priv fn write_abl_entry(
+    abl: std.ffi.MutPtr<u8>,
+    index: u64,
+    channels: u32,
+    byte_size: u32,
+    data_addr: u64,
+) needs { std.Unsafe } {
+    let base: u64 = abl.raw() + ABL_BUFFERS_OFFSET + index * AUDIO_BUFFER_SIZE
+    std.ffi.MutPtr.from_raw<u32>(base).write(channels)
+    std.ffi.MutPtr.from_raw<u32>(base + AUDIO_BUFFER_DATA_BYTES_OFFSET).write(byte_size)
+    std.ffi.MutPtr.from_raw<u64>(base + AUDIO_BUFFER_DATA_PTR_OFFSET).write(data_addr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_io_proc_zero_alloc(
+    in_abl: Option<std.ffi.Ptr<u8>>,
+    out_abl: Option<std.ffi.MutPtr<u8>>,
+    client: Option<std.ffi.MutPtr<u8>>,
+) -> i32 needs { std.Unsafe } {
+    run_io_proc_inner(in_abl, out_abl, client)
+}
+
+test "bleed_coreaudio_io_proc bridges duplex interleaved and planar AudioBufferLists with zero allocs" {
+    provide { std.Unsafe, TestAlloc } {
+        let ch_map: bleed.core.ChannelMap = bleed.core.ChannelMap.contiguous(2u16, 2u16)?
+        let tel: std.sync.Shared<RouteTelemetry> = std.sync.Shared.new(RouteTelemetry.new())
+        let tel_ctrl: std.sync.Shared<RouteTelemetry> = std.sync.Shared.share(tel)
+        defer std.sync.Shared.release(move tel_ctrl)
+        let cfg: bleed.core.StreamConfig = bleed.core.StreamConfig {
+            priming_frames: 32u32,
+            fade_frames: 8u32,
+            silence_threshold: 0.00001f32,
+            idle_hold_frames: 256u32,
+            prime_timeout_frames: 128u32,
+        }
+        let bridge: RtBridge = RtBridge.new(
+            2u16,
+            4u16,
+            move ch_map,
+            512u32,
+            cfg,
+            64u32,
+            move tel,
+        )?
+        // Duplex output device has 1 physical input buffer (index 0); tap starts at buffer 1.
+        bridge.set_tap_input_buffer_offset(1u32)
+        let box_id: u64 = match std.hot.try_box_new_shared<RtBridge>(move bridge) {
+            .Ok(id) => id,
+            .Err(b) => {
+                b.release()
+                assert false
+                0u64
+            },
+        }
+        defer {
+            if std.hot.try_box_into_inner<RtBridge>(box_id) is .Some(b) {
+                b.release()
+            }
+        }
+
+        // 32 frames * 2 ch * 4 bytes = 256 bytes per stereo buffer.
+        let phys_in: std.ffi.MutPtr<u8> = alloc_zeroed(256u64)
+        let tap_in: std.ffi.MutPtr<u8> = alloc_zeroed(256u64)
+        let out_b0: std.ffi.MutPtr<u8> = alloc_zeroed(256u64)
+        let out_b1: std.ffi.MutPtr<u8> = alloc_zeroed(256u64)
+        let in_abl: std.ffi.MutPtr<u8> = alloc_zeroed(40u64)
+        let out_abl: std.ffi.MutPtr<u8> = alloc_zeroed(40u64)
+        defer {
+            TestAlloc.free(phys_in)
+            TestAlloc.free(tap_in)
+            TestAlloc.free(out_b0)
+            TestAlloc.free(out_b1)
+            TestAlloc.free(in_abl)
+            TestAlloc.free(out_abl)
+        }
+        assert !phys_in.is_null() && !tap_in.is_null() && !out_b0.is_null() && !out_b1.is_null()
+        assert !in_abl.is_null() && !out_abl.is_null()
+
+        let phys_f: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw<f32>(phys_in.raw())
+        let tap_f: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw<f32>(tap_in.raw())
+        let out0_f: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw<f32>(out_b0.raw())
+        let out1_f: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw<f32>(out_b1.raw())
+        for f in 0..32u64 {
+            phys_f.write_at(f * 2u64, 99.0f32)
+            phys_f.write_at(f * 2u64 + 1u64, -99.0f32)
+            tap_f.write_at(f * 2u64, 0.5f32)
+            tap_f.write_at(f * 2u64 + 1u64, -0.25f32)
+            out0_f.write_at(f * 2u64, 7.0f32)
+            out0_f.write_at(f * 2u64 + 1u64, 7.0f32)
+            out1_f.write_at(f * 2u64, 7.0f32)
+            out1_f.write_at(f * 2u64 + 1u64, 7.0f32)
+        }
+        write_abl_header(in_abl, 2u32)
+        write_abl_entry(in_abl, 0u64, 2u32, 256u32, phys_in.raw())
+        write_abl_entry(in_abl, 1u64, 2u32, 256u32, tap_in.raw())
+
+        write_abl_header(out_abl, 2u32)
+        write_abl_entry(out_abl, 0u64, 2u32, 256u32, out_b0.raw())
+        write_abl_entry(out_abl, 1u64, 2u32, 256u32, out_b1.raw())
+
+        let client: Option<std.ffi.MutPtr<u8>> = .Some(std.ffi.MutPtr.from_raw<u8>(box_id))
+        let rc: i32 = run_io_proc_zero_alloc(
+            .Some(std.ffi.Ptr.as_const(in_abl)),
+            .Some(out_abl),
+            client,
+        )
+        assert rc == K_AUDIO_HARDWARE_NO_ERROR
+
+        for i in 0..64u64 {
+            assert out0_f.read_at(i) == 0.0f32
+        }
+        assert (out1_f.read_at(20u64 * 2u64) - 0.5f32).abs() < 0.001f32
+        assert (out1_f.read_at(20u64 * 2u64 + 1u64) - (-0.25f32)).abs() < 0.001f32
+
+        // Also verify planar non-interleaved tap input (buffer 1 = L mono, buffer 2 = R mono).
+        let planar_l: std.ffi.MutPtr<u8> = alloc_zeroed(128u64)
+        let planar_r: std.ffi.MutPtr<u8> = alloc_zeroed(128u64)
+        let planar_in_abl: std.ffi.MutPtr<u8> = alloc_zeroed(56u64)
+        defer {
+            TestAlloc.free(planar_l)
+            TestAlloc.free(planar_r)
+            TestAlloc.free(planar_in_abl)
+        }
+        let pl_f: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw<f32>(planar_l.raw())
+        let pr_f: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw<f32>(planar_r.raw())
+        for f in 0..32u64 {
+            pl_f.write_at(f, -0.75f32)
+            pr_f.write_at(f, 0.25f32)
+        }
+        write_abl_header(planar_in_abl, 3u32)
+        write_abl_entry(planar_in_abl, 0u64, 2u32, 256u32, phys_in.raw())
+        write_abl_entry(planar_in_abl, 1u64, 1u32, 128u32, planar_l.raw())
+        write_abl_entry(planar_in_abl, 2u64, 1u32, 128u32, planar_r.raw())
+
+        let rc_planar: i32 = run_io_proc_zero_alloc(
+            .Some(std.ffi.Ptr.as_const(planar_in_abl)),
+            .Some(out_abl),
+            client,
+        )
+        assert rc_planar == K_AUDIO_HARDWARE_NO_ERROR
+        assert (out1_f.read_at(20u64 * 2u64) - (-0.75f32)).abs() < 0.001f32
+        assert (out1_f.read_at(20u64 * 2u64 + 1u64) - 0.25f32).abs() < 0.001f32
+
+        // Disabled/absent input buffer (null mData with non-zero byte size) must not count
+        // toward silent_input_callbacks permission evidence.
+        let silent_before: u64 = std.sync.Shared.with<RouteTelemetry, u64>(tel_ctrl, { t =>
+            t.snapshot().silent_input_callbacks
+        })
+        let null_in_abl: std.ffi.MutPtr<u8> = alloc_zeroed(40u64)
+        defer TestAlloc.free(null_in_abl)
+        write_abl_header(null_in_abl, 2u32)
+        write_abl_entry(null_in_abl, 0u64, 2u32, 256u32, phys_in.raw())
+        write_abl_entry(null_in_abl, 1u64, 2u32, 256u32, 0u64)
+        let rc_disabled: i32 = run_io_proc_zero_alloc(
+            .Some(std.ffi.Ptr.as_const(null_in_abl)),
+            .Some(out_abl),
+            client,
+        )
+        assert rc_disabled == K_AUDIO_HARDWARE_NO_ERROR
+        let silent_after: u64 = std.sync.Shared.with<RouteTelemetry, u64>(tel_ctrl, { t =>
+            t.snapshot().silent_input_callbacks
+        })
+        assert silent_after == silent_before
+
+        // Null client_data cleanly zeroes output ABL without crashing.
+        out1_f.write_at(0u64, 1.0f32)
+        let rc_null: i32 = run_io_proc_zero_alloc(.None, .Some(out_abl), .None)
+        assert rc_null == K_AUDIO_HARDWARE_NO_ERROR
+        assert out1_f.read_at(0u64) == 0.0f32
+    }
+}
