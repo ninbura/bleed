@@ -2,9 +2,11 @@ namespace bleed.core
 
 /// Ring-buffer lifecycle state of an audio stream or vein.
 ///
-/// Every transition into `Idle` resets and zeroes the ring buffer epoch, so `Priming` always
-/// starts from an empty buffer with zero stale samples. Leaving `Active` normally must pass
-/// through `Draining` (audible micro-fade) and complete into `Idle` before re-priming.
+/// Explicit stops, prime timeouts, faults, and resumes from stopped reset and zero the ring buffer
+/// epoch when entering `Idle` so stale tail audio can never burst on restart. Automatic
+/// silence-hold transitions (`Active -> Draining -> Idle`) preserve any fresh onset already queued
+/// behind the silent run. Leaving `Active` normally must pass through `Draining` (audible
+/// micro-fade) and complete into `Idle` before re-priming.
 /// User controls such as mute and gain are orthogonal to this lifecycle state.
 @derive(Copy, Eq, Hash, Show)
 pub enum StreamState {

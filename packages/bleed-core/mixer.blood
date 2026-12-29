@@ -1,0 +1,233 @@
+namespace bleed.core
+
+/// Errors returned by channel-map gain/mix transfer operations.
+@derive(Copy, Eq, Show)
+pub enum MixError {
+    InvalidChannels { channels: u16 },
+    MapExceedsDevice { max_channel: u16, device_channels: u16 },
+    InvalidGain,
+}
+
+/// Zeroes every sample in `dst` so unmapped channels stay strictly silent.
+@inline
+pub fn clear_samples(mut dst: [f32]) {
+    for i in 0..dst.len() {
+        dst[i] = 0.0f32
+    }
+}
+
+/// Accumulates one planar channel `src * gain` into `dst`, returning the number of samples mixed.
+pub fn mix_plane_into(src: [f32], gain: f32, mut dst: [f32]) -> u32 fails { MixError } {
+    if !gain.is_finite() || gain < 0.0f32 {
+        fail .InvalidGain
+    }
+    let n_u64: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
+    let n: u32 = if n_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { n_u64.to_u32() }
+    if gain == 0.0f32 || n == 0u32 {
+        return n
+    }
+    for i in 0..n.to_u64() {
+        dst[i] = dst[i] + sanitize_sample(src[i]) * gain
+    }
+    n
+}
+
+@inline
+priv fn channel_at(map: ChannelMap, index: u16) -> u16 {
+    match map {
+        .Mono(m) => m.channel(),
+        .Stereo(s) => if index == 0u16 { s.left() } else { s.right() },
+        .Multi(m) => m.as_channels()[index.to_u64()],
+    }
+}
+
+priv fn frame_count_for(src_len: u64, src_channels: u16, dst_len: u64, dst_channels: u16) -> u32 {
+    let sf: u64 = src_len / src_channels.to_u64()
+    let df: u64 = dst_len / dst_channels.to_u64()
+    let n: u64 = if sf < df { sf } else { df }
+    if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() }
+}
+
+priv fn validate_mix_bounds(
+    src_channels: u16,
+    dst_map: ChannelMap,
+    dst_channels: u16,
+    gain: f32,
+) fails { MixError } {
+    if src_channels == 0u16 || src_channels > MAX_CHANNELS {
+        fail .InvalidChannels { channels: src_channels }
+    }
+    if dst_channels == 0u16 || dst_channels > MAX_CHANNELS {
+        fail .InvalidChannels { channels: dst_channels }
+    }
+    if !dst_map.fits_device(dst_channels) {
+        fail .MapExceedsDevice { max_channel: dst_map.max_channel(), device_channels: dst_channels }
+    }
+    if !gain.is_finite() || gain < 0.0f32 {
+        fail .InvalidGain
+    }
+}
+
+/// Accumulates interleaved `src` (`src_channels` channels) into the channels selected by `dst_map`
+/// inside interleaved `dst` (`dst_channels` channels) with linear `gain`.
+///
+/// Channel count matching:
+/// - `src_channels == dst_map.channel_count()`: 1-to-1 channel transfer.
+/// - `src_channels == 1` into stereo/multi `dst_map`: mono upmix across every mapped target channel.
+/// - `src_channels > 1` into mono `dst_map`: equal-weight average fold-down (`sum / src_channels`).
+/// - Other mismatches: transfers `0..min(src_channels, dst_map.channel_count())` in order.
+///
+/// Unmapped channels in `dst` are never modified.
+pub fn mix_interleaved_into(
+    src: [f32],
+    src_channels: u16,
+    dst_map: ChannelMap,
+    dst_channels: u16,
+    gain: f32,
+    mut dst: [f32],
+) -> u32 fails { MixError } {
+    validate_mix_bounds(src_channels, dst_map, dst_channels, gain)?
+    let frames: u32 = frame_count_for(src.len(), src_channels, dst.len(), dst_channels)
+    if frames == 0u32 || gain == 0.0f32 {
+        return frames
+    }
+    let src_ch: u64 = src_channels.to_u64()
+    let dst_ch: u64 = dst_channels.to_u64()
+    let dst_count: u16 = dst_map.channel_count()
+
+    // Fast path: stereo -> stereo (the primary app-tap to output-pair route).
+    if src_channels == 2u16 {
+        if dst_map is .Stereo(pair) {
+            let dl: u64 = pair.left().to_u64()
+            let dr: u64 = pair.right().to_u64()
+            for f in 0..frames.to_u64() {
+                let s_off: u64 = f * 2u64
+                let d_off: u64 = f * dst_ch
+                dst[d_off + dl] = dst[d_off + dl] + sanitize_sample(src[s_off]) * gain
+                dst[d_off + dr] = dst[d_off + dr] + sanitize_sample(src[s_off + 1u64]) * gain
+            }
+            return frames
+        }
+    }
+
+    // Mono source upmix into any target map.
+    if src_channels == 1u16 {
+        for f in 0..frames.to_u64() {
+            let scaled: f32 = sanitize_sample(src[f]) * gain
+            let d_off: u64 = f * dst_ch
+            for k in 0..dst_count {
+                let target: u64 = channel_at(dst_map, k).to_u64()
+                dst[d_off + target] = dst[d_off + target] + scaled
+            }
+        }
+        return frames
+    }
+
+    // Multi-channel source fold-down into mono target.
+    if dst_map is .Mono(mono) {
+        let target: u64 = mono.channel().to_u64()
+        let scale: f32 = gain / src_channels.to_f32()
+        for f in 0..frames.to_u64() {
+            let s_off: u64 = f * src_ch
+            let sum: f32 = 0.0f32
+            for c in 0..src_ch {
+                sum = sum + sanitize_sample(src[s_off + c])
+            }
+            let d_off: u64 = f * dst_ch
+            dst[d_off + target] = dst[d_off + target] + sum * scale
+        }
+        return frames
+    }
+
+    // General 1-to-1 / min-count channel transfer.
+    let pairs: u16 = if src_channels < dst_count { src_channels } else { dst_count }
+    for f in 0..frames.to_u64() {
+        let s_off: u64 = f * src_ch
+        let d_off: u64 = f * dst_ch
+        for k in 0..pairs {
+            let target: u64 = channel_at(dst_map, k).to_u64()
+            dst[d_off + target] = dst[d_off + target] + sanitize_sample(src[s_off + k.to_u64()]) * gain
+        }
+    }
+    frames
+}
+
+/// Clears `dst` completely (muting every unmapped channel) and routes interleaved `src` onto
+/// `dst_map` with linear `gain`.
+pub fn route_interleaved_into(
+    src: [f32],
+    src_channels: u16,
+    dst_map: ChannelMap,
+    dst_channels: u16,
+    gain: f32,
+    mut dst: [f32],
+) -> u32 fails { MixError } {
+    validate_mix_bounds(src_channels, dst_map, dst_channels, gain)?
+    clear_samples(mut dst)
+    mix_interleaved_into(src, src_channels, dst_map, dst_channels, gain, mut dst)?
+}
+
+/// Accumulates channels selected by `src_map` out of interleaved `src` (`src_channels` channels)
+/// into channels selected by `dst_map` inside interleaved `dst` (`dst_channels` channels).
+pub fn mix_mapped_interleaved_into(
+    src: [f32],
+    src_channels: u16,
+    src_map: ChannelMap,
+    dst_map: ChannelMap,
+    dst_channels: u16,
+    gain: f32,
+    mut dst: [f32],
+) -> u32 fails { MixError } {
+    validate_mix_bounds(src_channels, dst_map, dst_channels, gain)?
+    if !src_map.fits_device(src_channels) {
+        fail .MapExceedsDevice { max_channel: src_map.max_channel(), device_channels: src_channels }
+    }
+    let frames: u32 = frame_count_for(src.len(), src_channels, dst.len(), dst_channels)
+    if frames == 0u32 || gain == 0.0f32 {
+        return frames
+    }
+    let src_ch: u64 = src_channels.to_u64()
+    let dst_ch: u64 = dst_channels.to_u64()
+    let src_count: u16 = src_map.channel_count()
+    let dst_count: u16 = dst_map.channel_count()
+
+    if src_count == 1u16 {
+        let sc: u64 = channel_at(src_map, 0u16).to_u64()
+        for f in 0..frames.to_u64() {
+            let scaled: f32 = sanitize_sample(src[f * src_ch + sc]) * gain
+            let d_off: u64 = f * dst_ch
+            for k in 0..dst_count {
+                let target: u64 = channel_at(dst_map, k).to_u64()
+                dst[d_off + target] = dst[d_off + target] + scaled
+            }
+        }
+        return frames
+    }
+
+    if dst_map is .Mono(mono) {
+        let target: u64 = mono.channel().to_u64()
+        let scale: f32 = gain / src_count.to_f32()
+        for f in 0..frames.to_u64() {
+            let s_off: u64 = f * src_ch
+            let sum: f32 = 0.0f32
+            for k in 0..src_count {
+                sum = sum + sanitize_sample(src[s_off + channel_at(src_map, k).to_u64()])
+            }
+            let d_off: u64 = f * dst_ch
+            dst[d_off + target] = dst[d_off + target] + sum * scale
+        }
+        return frames
+    }
+
+    let pairs: u16 = if src_count < dst_count { src_count } else { dst_count }
+    for f in 0..frames.to_u64() {
+        let s_off: u64 = f * src_ch
+        let d_off: u64 = f * dst_ch
+        for k in 0..pairs {
+            let s: f32 = sanitize_sample(src[s_off + channel_at(src_map, k).to_u64()])
+            let target: u64 = channel_at(dst_map, k).to_u64()
+            dst[d_off + target] = dst[d_off + target] + s * gain
+        }
+    }
+    frames
+}

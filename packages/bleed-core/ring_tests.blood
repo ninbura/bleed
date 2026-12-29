@@ -1,0 +1,452 @@
+namespace bleed.core
+
+@budget(max_heap_allocs: 0)
+priv fn run_ring_hot_path_zero_alloc(
+    ring: AudioRing,
+    interleaved_in: [f32],
+    mut interleaved_out: [f32],
+    plane_l: [f32],
+    plane_r: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+) -> bool {
+    let pushed: AudioRing.PushStatus = ring.push_interleaved(interleaved_in)
+    if !(pushed is .Written { frames: 4, dropped: 0 }) {
+        return false
+    }
+    let popped: u32 = ring.pop_interleaved_into(mut interleaved_out)
+    if popped != 4u32 {
+        return false
+    }
+
+    let wb: AudioRing.WriteBatch = ring.begin_write(4u32)
+    if wb.frames() != 4u32 {
+        return false
+    }
+    let wl: u32 = ring.write_plane(wb, 0u16, plane_l)
+    let wr: u32 = ring.write_plane(wb, 1u16, plane_r)
+    if wl != 4u32 || wr != 4u32 || !ring.commit_write(wb) {
+        return false
+    }
+
+    let rb: AudioRing.ReadBatch = ring.begin_read(4u32)
+    if rb.frames() != 4u32 {
+        return false
+    }
+    let rl: u32 = ring.read_plane_into(rb, 0u16, mut out_l)
+    let rr: u32 = ring.read_plane_into(rb, 1u16, mut out_r)
+    if !ring.commit_read(rb) || rl != 4u32 || rr != 4u32 {
+        return false
+    }
+
+    let _ = ring.push_interleaved(interleaved_in)
+    let scan: AudioRing.SilenceScan = ring.discard_leading_silence(0.0001f32, 4u32)
+    if !(scan is .SignalFound { discarded: 0 }) {
+        return false
+    }
+    let trimmed: u32 = ring.discard_oldest(1u32)
+    if trimmed != 1u32 {
+        return false
+    }
+    let fl: AudioRing.FlushReport = ring.flush()
+    fl.discarded_frames == 3u32 && ring.is_empty()
+}
+
+test "audio ring rejects invalid dimensions and rounds capacity to a power of two" {
+    assert try { let _ = AudioRing.new(0u32, 2u16)?; false } catch { AudioRing.Error.EmptyCapacity => true, _ => ? }
+    assert try { let _ = AudioRing.new(64u32, 0u16)?; false } catch { AudioRing.Error.InvalidChannels { channels } => channels == 0u16, _ => ? }
+    assert try { let _ = AudioRing.new(64u32, MAX_CHANNELS + 1u16)?; false } catch { AudioRing.Error.InvalidChannels { channels } => channels == MAX_CHANNELS + 1u16, _ => ? }
+    assert try { let _ = AudioRing.new(MAX_RING_FRAMES + 1u32, 1u16)?; false } catch { AudioRing.Error.CapacityTooLarge { .. } => true, _ => ? }
+    assert try { let _ = AudioRing.new(MAX_RING_FRAMES, 64u16)?; false } catch { AudioRing.Error.CapacityTooLarge { .. } => true, _ => ? }
+
+    let ring: AudioRing = AudioRing.new(100u32, 2u16)?
+    assert ring.capacity_frames() == 128u32
+    assert ring.channels() == 2u16
+    assert ring.available_frames() == 0u32
+    assert ring.free_frames() == 128u32
+    assert ring.epoch() == 0u32
+    assert ring.is_empty()
+}
+
+test "audio ring supports interleaved and planar round-trips with zero heap allocations" {
+    let ring: AudioRing = AudioRing.new(8u32, 2u16)?
+    let interleaved_in: [f32; 8] = [0.1f32, -0.1f32, 0.2f32, -0.2f32, 0.3f32, -0.3f32, 0.4f32, -0.4f32]
+    let interleaved_out: [f32; 8] = [0.0f32; 8]
+    let plane_l: [f32; 4] = [0.5f32, 0.6f32, 0.7f32, 0.8f32]
+    let plane_r: [f32; 4] = [-0.5f32, -0.6f32, -0.7f32, -0.8f32]
+    let out_l: [f32; 4] = [0.0f32; 4]
+    let out_r: [f32; 4] = [0.0f32; 4]
+
+    assert run_ring_hot_path_zero_alloc(
+        ring,
+        interleaved_in,
+        mut interleaved_out,
+        plane_l,
+        plane_r,
+        mut out_l,
+        mut out_r,
+    )
+    for i in 0..8 {
+        assert interleaved_out[i] == interleaved_in[i]
+    }
+    for i in 0..4 {
+        assert out_l[i] == plane_l[i]
+        assert out_r[i] == plane_r[i]
+    }
+    assert ring.epoch() == 1u32
+}
+
+test "audio ring flush rejects in-flight producer writes and expired consumer read batches" {
+    let ring: AudioRing = AudioRing.new(8u32, 2u16)?
+    let old_audio: [f32; 8] = [0.25f32, -0.25f32, 0.25f32, -0.25f32, 0.25f32, -0.25f32, 0.25f32, -0.25f32]
+    assert ring.push_interleaved(old_audio) is .Written { frames: 4, dropped: 0 }
+
+    // Consumer opens a read batch, and producer opens an in-flight write batch before flush.
+    let stale_read: AudioRing.ReadBatch = ring.begin_read(1u32)
+    assert stale_read.frames() == 1u32
+
+    let stale_write: AudioRing.WriteBatch = ring.begin_write(2u32)
+    assert stale_write.frames() == 2u32
+    let p0: [f32; 2] = [0.9f32, 0.9f32]
+    assert ring.write_plane(stale_write, 0u16, p0) == 2u32
+    assert ring.write_plane(stale_write, 1u16, p0) == 2u32
+
+    // Consumer flushes while both batches are open.
+    let report: AudioRing.FlushReport = ring.flush()
+    assert report.epoch == 1u32
+    assert report.discarded_frames == 4u32
+    assert ring.is_empty()
+
+    // Committing the expired ReadBatch must fail without rewinding read_pos.
+    assert !ring.commit_read(stale_read)
+    assert ring.is_empty()
+    assert ring.available_frames() == 0u32
+
+    // Committing the stale WriteBatch must fail atomically.
+    assert !ring.commit_write(stale_write)
+    assert ring.is_empty()
+    assert ring.available_frames() == 0u32
+
+    // Fresh epoch-1 write succeeds cleanly.
+    let fresh: [f32; 4] = [0.75f32, -0.75f32, 0.75f32, -0.75f32]
+    assert ring.push_interleaved(fresh) is .Written { frames: 2, dropped: 0 }
+    let out: [f32; 4] = [0.0f32; 4]
+    assert ring.pop_interleaved_into(mut out) == 2u32
+    for i in 0..4 {
+        assert out[i] == fresh[i]
+    }
+}
+
+test "audio ring handles 32-bit write_pos, read_pos, and epoch wraparound cleanly" {
+    let ring: AudioRing = AudioRing.new(4u32, 2u16)?
+    let near_max: u32 = std.u32.MAX - 1u32
+    // Position both cursors and epoch right before u32.MAX wraparound.
+    ring.write_state.value.store(pack_write_state(std.u32.MAX, near_max), .Release)
+    ring.read_pos.value.store(near_max, .Release)
+    assert ring.is_empty()
+    assert ring.free_frames() == 4u32
+    assert ring.epoch() == std.u32.MAX
+
+    // Push 4 frames across the u32 write_pos wrap boundary.
+    let src: [f32; 8] = [1.0f32, -1.0f32, 2.0f32, -2.0f32, 3.0f32, -3.0f32, 4.0f32, -4.0f32]
+    assert ring.push_interleaved(src) is .Written { frames: 4, dropped: 0 }
+    assert ring.available_frames() == 4u32
+    assert ring.free_frames() == 0u32
+
+    // Pop 3 frames across the u32 read_pos wrap boundary, leaving 1 frame.
+    let out: [f32; 6] = [0.0f32; 6]
+    assert ring.pop_interleaved_into(mut out) == 3u32
+    for i in 0..6 {
+        assert out[i] == src[i]
+    }
+    assert ring.available_frames() == 1u32
+
+    // Flush wraps epoch from u32.MAX to 0 without altering write_pos.
+    let fl: AudioRing.FlushReport = ring.flush()
+    assert fl.epoch == 0u32
+    assert fl.discarded_frames == 1u32
+    assert ring.epoch() == 0u32
+    assert ring.is_empty()
+
+    // Ring continues operating cleanly post-wrap.
+    let after: [f32; 4] = [9.0f32, -9.0f32, 10.0f32, -10.0f32]
+    assert ring.push_interleaved(after) is .Written { frames: 2, dropped: 0 }
+    let out2: [f32; 4] = [0.0f32; 4]
+    assert ring.pop_interleaved_into(mut out2) == 2u32
+    for i in 0..4 {
+        assert out2[i] == after[i]
+    }
+}
+
+test "audio ring is shareable across Shared handles and discards leading silence including non-finite samples" {
+    let shared: Shared<AudioRing> = Shared.new(AudioRing.new(8u32, 2u16)?)
+    let ok: bool = shared.with { ring =>
+        let buf: [f32; 8] = [
+            0.0f32, 0.0f32,
+            std.f32.NAN, std.f32.INFINITY,
+            0.00001f32, -0.00001f32,
+            0.5f32, -0.25f32,
+        ]
+        let pushed: AudioRing.PushStatus = ring.push_interleaved(buf)
+        let scan: AudioRing.SilenceScan = ring.discard_leading_silence(0.0001f32, 4u32)
+        let out: [f32; 4] = [0.0f32; 4]
+        let popped: u32 = ring.pop_interleaved_into(mut out)
+        (pushed is .Written { frames: 4, dropped: 0 })
+            && (scan is .SignalFound { discarded: 3 })
+            && popped == 1u32
+            && out[0] == 0.5f32
+            && out[1] == -0.25f32
+    }
+    Shared.release(move shared)
+    assert ok
+}
+
+test "audio ring preserves ordering and zero corruption under two-thread producer and consumer-flush stress" {
+    provide { std.tasks.PoolTasks } {
+        let ring: AudioRing = AudioRing.new(64u32, 2u16)?
+        let started: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let consumer_flushed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+        let (consumer_ok, consumed_frames, flush_count, last_seen): (bool, u64, u32, f32) = scope {
+            let producer = fork {
+                while !started.load(.Acquire) {}
+                let seq: u32 = 1u32
+                let block: [f32; 16] = [0.0f32; 16]
+                let rounds: u32 = 0u32
+                // Run at least 4000 blocks and keep feeding until consumer has performed a live
+                // flush so scheduling variance can never bypass concurrent flush coverage.
+                while rounds < 4000u32 || !consumer_flushed.load(.Acquire) {
+                    for f in 0..8u64 {
+                        let tag: f32 = seq.to_f32()
+                        block[f * 2u64] = tag
+                        block[f * 2u64 + 1u64] = -tag
+                        seq += 1u32
+                    }
+                    let _ = ring.push_interleaved(block)
+                    rounds += 1u32
+                    if rounds >= 200_000u32 {
+                        break
+                    }
+                }
+                done.store(true, .Release)
+            }
+
+            started.store(true, .Release)
+            let ok: bool = true
+            let consumed: u64 = 0u64
+            let flushes: u32 = 0u32
+            let last: f32 = 0.0f32
+            let out: [f32; 16] = [0.0f32; 16]
+            let iter: u32 = 0u32
+            while !done.load(.Acquire) {
+                iter += 1u32
+                if iter % 37u32 == 0u32 {
+                    let _ = ring.flush()
+                    flushes += 1u32
+                    if flushes == 1u32 {
+                        consumer_flushed.store(true, .Release)
+                    }
+                } else {
+                    let got: u32 = ring.pop_interleaved_into(mut out)
+                    for f in 0..got.to_u64() {
+                        let l: f32 = out[f * 2u64]
+                        let r: f32 = out[f * 2u64 + 1u64]
+                        if l <= last || r != -l {
+                            ok = false
+                        }
+                        last = l
+                        consumed += 1u64
+                    }
+                }
+            }
+            loop {
+                let got: u32 = ring.pop_interleaved_into(mut out)
+                if got == 0u32 {
+                    break ()
+                }
+                for f in 0..got.to_u64() {
+                    let l: f32 = out[f * 2u64]
+                    let r: f32 = out[f * 2u64 + 1u64]
+                    if l <= last || r != -l {
+                        ok = false
+                    }
+                    last = l
+                    consumed += 1u64
+                }
+            }
+            producer.join_ok()
+            (ok, consumed, flushes, last)
+        }
+
+        assert consumer_ok
+        assert consumed_frames > 0u64
+        assert last_seen > 0.0f32
+        assert flush_count > 0u32
+    }
+}
+
+priv fn check_ring_fifo_trial(mut t: std.Tape) -> bool {
+    let cap_pow: u32 = (1u32 << t.uint_span(1u64, 5u64).to_u32())
+    let channels: u16 = t.uint_span(1u64, 4u64).to_u16()
+    let ring: AudioRing = try {
+        AudioRing.new(cap_pow, channels)?
+    } catch {
+        AudioRing.Error.EmptyCapacity => return false,
+        AudioRing.Error.InvalidChannels { .. } => return false,
+        AudioRing.Error.CapacityTooLarge { .. } => return false,
+    }
+    let oracle: Vec<f32> = []
+    let expected_epoch: u32 = 0u32
+    let next_tag: u32 = 1u32
+    let steps: u64 = t.uint_span(8u64, 48u64)
+
+    for _ in 0..steps {
+        let op: u64 = t.pick(5u64)
+        if op == 0u64 {
+            let req: u32 = t.uint_span(0u64, (cap_pow + 4u32).to_u64()).to_u32()
+            let src: Vec<f32> = Vec.with_capacity(req.to_u64() * channels.to_u64())
+            for _ in 0..req {
+                for c in 0..channels {
+                    src.push((next_tag.to_f32()) + (c.to_f32() * 0.01f32))
+                }
+                next_tag += 1u32
+            }
+            let avail_before: u32 = (oracle.len() / channels.to_u64()).to_u32()
+            let free_before: u32 = cap_pow - avail_before
+            let expect_written: u32 = if req < free_before { req } else { free_before }
+            let expect_dropped: u32 = req - expect_written
+            let status: AudioRing.PushStatus = ring.push_interleaved(src.view_of())
+            if status != (.Written { frames: expect_written, dropped: expect_dropped }) {
+                return false
+            }
+            for i in 0..(expect_written.to_u64() * channels.to_u64()) {
+                oracle.push(src[i])
+            }
+        } else if op == 1u64 {
+            let req: u32 = t.uint_span(0u64, (cap_pow + 4u32).to_u64()).to_u32()
+            let dst: Vec<f32> = Vec.filled(req.to_u64() * channels.to_u64(), -999.0f32)
+            let avail_before: u32 = (oracle.len() / channels.to_u64()).to_u32()
+            let expect_read: u32 = if req < avail_before { req } else { avail_before }
+            let got: u32 = ring.pop_interleaved_into(mut dst.items.slice_mut(0u64, dst.len()))
+            if got != expect_read {
+                return false
+            }
+            let sample_count: u64 = got.to_u64() * channels.to_u64()
+            for i in 0..sample_count {
+                if dst[i] != oracle[i] {
+                    return false
+                }
+            }
+            if sample_count > 0u64 {
+                let tail: Vec<f32> = oracle.slice(sample_count, oracle.len())
+                oracle = tail
+            }
+        } else if op == 2u64 {
+            let req: u32 = t.uint_span(1u64, (cap_pow + 2u32).to_u64()).to_u32()
+            let batch: AudioRing.WriteBatch = ring.begin_write(req)
+            let take: u32 = batch.frames()
+            let planes: Vec<Vec<f32>> = Vec.with_capacity(channels.to_u64())
+            for _ in 0..channels {
+                planes.push(Vec.with_capacity(take.to_u64()))
+            }
+            for _ in 0..take {
+                for c in 0..channels {
+                    let v: f32 = (next_tag.to_f32()) + (c.to_f32() * 0.01f32)
+                    planes[c.to_u64()].push(v)
+                    oracle.push(v)
+                }
+                next_tag += 1u32
+            }
+            for c in 0..channels {
+                let wrote: u32 = ring.write_plane(batch, c, planes[c.to_u64()].view_of())
+                if wrote != take {
+                    return false
+                }
+            }
+            if !ring.commit_write(batch) {
+                return false
+            }
+        } else if op == 3u64 {
+            let req: u32 = t.uint_span(1u64, (cap_pow + 2u32).to_u64()).to_u32()
+            let batch: AudioRing.ReadBatch = ring.begin_read(req)
+            let take: u32 = batch.frames()
+            let avail_before: u32 = (oracle.len() / channels.to_u64()).to_u32()
+            let expect_read: u32 = if req < avail_before { req } else { avail_before }
+            if take != expect_read {
+                return false
+            }
+            for c in 0..channels {
+                let plane_out: Vec<f32> = Vec.filled(take.to_u64(), 0.0f32)
+                let got: u32 = ring.read_plane_into(
+                    batch,
+                    c,
+                    mut plane_out.items.slice_mut(0u64, plane_out.len()),
+                )
+                if got != take {
+                    return false
+                }
+                for f in 0..take.to_u64() {
+                    if plane_out[f] != oracle[f * channels.to_u64() + c.to_u64()] {
+                        return false
+                    }
+                }
+            }
+            if !ring.commit_read(batch) {
+                return false
+            }
+            let sample_count: u64 = take.to_u64() * channels.to_u64()
+            if sample_count > 0u64 {
+                let tail: Vec<f32> = oracle.slice(sample_count, oracle.len())
+                oracle = tail
+            }
+        } else {
+            let race_inflight: bool = t.bool()
+            let stale: Option<AudioRing.WriteBatch> = if race_inflight {
+                let b: AudioRing.WriteBatch = ring.begin_write(2u32)
+                if b.frames() > 0u32 {
+                    let junk: Vec<f32> = Vec.filled(b.frames().to_u64(), -777.0f32)
+                    for c in 0..channels {
+                        let _ = ring.write_plane(b, c, junk.view_of())
+                    }
+                    .Some(b)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let stale_r: AudioRing.ReadBatch = ring.begin_read(1u32)
+            let expect_discarded: u32 = (oracle.len() / channels.to_u64()).to_u32()
+            let fl: AudioRing.FlushReport = ring.flush()
+            expected_epoch += 1u32
+            if fl.epoch != expected_epoch || fl.discarded_frames != expect_discarded {
+                return false
+            }
+            oracle.clear()
+            if ring.commit_read(stale_r) {
+                return false
+            }
+            if stale is .Some(b) {
+                if ring.commit_write(b) {
+                    return false
+                }
+            }
+        }
+
+        let oracle_frames: u32 = (oracle.len() / channels.to_u64()).to_u32()
+        if ring.available_frames() != oracle_frames
+            || ring.free_frames() != cap_pow - oracle_frames
+            || ring.epoch() != expected_epoch
+        {
+            return false
+        }
+    }
+    true
+}
+
+test "audio ring matches a reference FIFO across random interleaved, planar, overrun, and flush schedules" {
+    verify.property(.{ name: "ring_fifo", seed: 101u64, trials: 48u64 }) { mut t =>
+        check_ring_fifo_trial(mut t)
+    }
+}

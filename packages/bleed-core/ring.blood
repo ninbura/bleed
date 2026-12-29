@@ -1,0 +1,515 @@
+namespace bleed.core
+
+/// Maximum frame capacity for an `AudioRing` (power of two; ~21.8 s at 48 kHz).
+pub const MAX_RING_FRAMES: u32 = 1_048_576
+
+/// Maximum total `f32` samples across all channels in one `AudioRing` (64 MiB).
+pub const MAX_RING_SAMPLES: u64 = 16_777_216
+
+/// Errors returned when constructing an `AudioRing`.
+@derive(Copy, Eq, Show)
+pub enum AudioRing.Error {
+    EmptyCapacity,
+    InvalidChannels { channels: u16 },
+    CapacityTooLarge { frames: u32, channels: u16 },
+}
+
+/// Outcome of an interleaved producer push onto an `AudioRing`.
+@derive(Copy, Eq, Show)
+pub enum AudioRing.PushStatus {
+    /// `frames` were committed; `dropped` frames could not fit due to overrun.
+    Written { frames: u32, dropped: u32 },
+    /// A consumer `flush()` advanced the epoch mid-write; the in-flight batch was discarded.
+    EpochReset,
+}
+
+/// Summary returned by `AudioRing.flush`.
+@derive(Copy, Eq, Show)
+pub struct AudioRing.FlushReport {
+    pub epoch: u32,
+    pub discarded_frames: u32,
+}
+
+/// Result of scanning and discarding leading silent frames on the consumer side.
+@derive(Copy, Eq, Show)
+pub enum AudioRing.SilenceScan {
+    AllSilent { discarded: u32 },
+    SignalFound { discarded: u32 },
+}
+
+/// Staged producer write reservation for zero-allocation planar frame writes.
+///
+/// Caller contract: write every channel `0..ring.channels()` with `write_plane` before calling
+/// `commit_write`; omitted channels retain prior ring contents.
+@derive(Copy, Eq, Show)
+pub struct AudioRing.WriteBatch {
+    priv epoch: u32,
+    priv start: u32,
+    priv frames: u32,
+}
+
+/// Staged consumer read reservation for zero-allocation planar frame reads.
+///
+/// Any `AudioRing.flush()` invalidates open `ReadBatch` tokens from the prior epoch; committing
+/// an expired `ReadBatch` returns `false` without modifying `read_pos`.
+@derive(Copy, Eq, Show)
+pub struct AudioRing.ReadBatch {
+    priv epoch: u32,
+    priv start: u32,
+    priv frames: u32,
+}
+
+@inline
+pub fn AudioRing.WriteBatch.frames(batch: AudioRing.WriteBatch) -> u32 {
+    batch.frames
+}
+
+@inline
+pub fn AudioRing.ReadBatch.frames(batch: AudioRing.ReadBatch) -> u32 {
+    batch.frames
+}
+
+@inline
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@inline
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@inline
+priv fn pack_write_state(epoch: u32, write_pos: u32) -> u64 {
+    (epoch.to_u64() << 32u64) | write_pos.to_u64()
+}
+
+@inline
+priv fn unpack_epoch(ws: u64) -> u32 {
+    (ws >> 32u64).to_u32()
+}
+
+@inline
+priv fn unpack_write_pos(ws: u64) -> u32 {
+    (ws & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn next_pow2_u32(n: u32) -> u32 {
+    if n <= 1u32 {
+        return 1u32
+    }
+    let p: u32 = 1u32
+    while p < n && p < MAX_RING_FRAMES {
+        p = p << 1u32
+    }
+    p
+}
+
+/// Pure-Blood, lock-free SPSC ring buffer for multi-channel `f32` audio frames.
+///
+/// Storage is planar (`channels` contiguous power-of-two planes of `Atomic<u32>` sample bits),
+/// allocated once in `AudioRing.new` so every producer/consumer/flush call performs zero heap
+/// allocations and needs no locks or `std.Unsafe`.
+///
+/// `write_state` packs `(epoch: u32, write_pos: u32)` into a single `Atomic<u64>`:
+/// - Consumer `flush()` atomically increments `epoch` via a wait-free `fetch_add(1 << 32)`,
+///   zeroes all committed unread frames `[read_pos, write_pos)`, and advances `read_pos`.
+/// - Producer commits via a single CAS on `write_state`; if a flush occurred mid-write, the
+///   epoch mismatch rejects the stale in-flight write atomically.
+///
+/// Concurrency contract: at most one producer thread calls write operations and at most one
+/// consumer thread calls read/scan/discard/flush operations concurrently.
+pub struct AudioRing {
+    priv samples: Vec<std.sync.Atomic<u32>>,
+    priv capacity_frames: u32,
+    priv mask: u32,
+    priv channels: u16,
+    priv write_state: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    priv read_pos: std.sync.CachePadded<std.sync.Atomic<u32>>,
+}
+
+/// Allocates a power-of-two SPSC `AudioRing` holding at least `min_frames` frames across
+/// `channels` channels (`1..=MAX_CHANNELS`).
+pub fn AudioRing.new(min_frames: u32, channels: u16) -> AudioRing fails { AudioRing.Error } {
+    if channels == 0u16 || channels > MAX_CHANNELS {
+        fail .InvalidChannels { channels }
+    }
+    if min_frames == 0u32 {
+        fail .EmptyCapacity
+    }
+    if min_frames > MAX_RING_FRAMES {
+        fail .CapacityTooLarge { frames: min_frames, channels }
+    }
+    let cap_frames: u32 = next_pow2_u32(min_frames)
+    let total_samples: u64 = cap_frames.to_u64() * channels.to_u64()
+    if total_samples > MAX_RING_SAMPLES {
+        fail .CapacityTooLarge { frames: min_frames, channels }
+    }
+    AudioRing {
+        samples: Vec.zeroed_atomic_u32(total_samples),
+        capacity_frames: cap_frames,
+        mask: cap_frames - 1u32,
+        channels,
+        write_state: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        read_pos: std.sync.CachePadded.new(std.sync.Atomic.new(0u32)),
+    }
+}
+
+@inline
+pub fn AudioRing.capacity_frames(ring: AudioRing) -> u32 {
+    ring.capacity_frames
+}
+
+@inline
+pub fn AudioRing.channels(ring: AudioRing) -> u16 {
+    ring.channels
+}
+
+@inline
+pub fn AudioRing.epoch(ring: AudioRing) -> u32 {
+    unpack_epoch(ring.write_state.value.load(.Acquire))
+}
+
+@inline
+pub fn AudioRing.available_frames(ring: AudioRing) -> u32 {
+    let w: u32 = unpack_write_pos(ring.write_state.value.load(.Acquire))
+    let r: u32 = ring.read_pos.value.load(.Acquire)
+    wrap_sub_u32(w, r)
+}
+
+@inline
+pub fn AudioRing.free_frames(ring: AudioRing) -> u32 {
+    let used: u32 = ring.available_frames()
+    if used >= ring.capacity_frames {
+        0u32
+    } else {
+        ring.capacity_frames - used
+    }
+}
+
+@inline
+pub fn AudioRing.is_empty(ring: AudioRing) -> bool {
+    ring.available_frames() == 0u32
+}
+
+@inline
+priv fn plane_base(ring: AudioRing, channel: u16) -> u64 {
+    channel.to_u64() * ring.capacity_frames.to_u64()
+}
+
+@inline
+priv fn read_slot_f32(ring: AudioRing, base: u64, slot: u32) -> f32 {
+    std.f32.from_bits(ring.samples[base + slot.to_u64()].load(.Relaxed))
+}
+
+@inline
+priv fn write_slot_f32(ring: AudioRing, base: u64, slot: u32, sample: f32) {
+    ring.samples[base + slot.to_u64()].store(sample.to_bits(), .Relaxed)
+}
+
+priv fn zero_ring_span(ring: AudioRing, start: u32, count: u32) {
+    if count == 0u32 {
+        return
+    }
+    let cap: u32 = ring.capacity_frames
+    let idx: u32 = start & ring.mask
+    let first_avail: u32 = cap - idx
+    let n1: u32 = if first_avail < count { first_avail } else { count }
+    let n2: u32 = count - n1
+    for c in 0..ring.channels {
+        let base: u64 = plane_base(ring, c)
+        for i in 0..n1.to_u64() {
+            ring.samples[base + idx.to_u64() + i].store(0u32, .Relaxed)
+        }
+        for i in 0..n2.to_u64() {
+            ring.samples[base + i].store(0u32, .Relaxed)
+        }
+    }
+}
+
+/// Producer: reserves up to `max_frames` free frame slots without publishing them yet.
+/// Caller must populate every channel `0..channels()` via `write_plane` before `commit_write`.
+pub fn AudioRing.begin_write(ring: AudioRing, max_frames: u32) -> AudioRing.WriteBatch {
+    let ws: u64 = ring.write_state.value.load(.Acquire)
+    let epoch: u32 = unpack_epoch(ws)
+    let w: u32 = unpack_write_pos(ws)
+    let r: u32 = ring.read_pos.value.load(.Acquire)
+    let used: u32 = wrap_sub_u32(w, r)
+    let free: u32 = if used >= ring.capacity_frames { 0u32 } else { ring.capacity_frames - used }
+    let take: u32 = if max_frames < free { max_frames } else { free }
+    AudioRing.WriteBatch { epoch, start: w, frames: take }
+}
+
+/// Producer: writes one planar channel into a reserved `WriteBatch`, zero-filling any shortfall
+/// if `src` has fewer than `batch.frames()` samples.
+pub fn AudioRing.write_plane(
+    ring: AudioRing,
+    batch: AudioRing.WriteBatch,
+    channel: u16,
+    src: [f32],
+) -> u32 {
+    if channel >= ring.channels || batch.frames == 0u32 {
+        return 0u32
+    }
+    let cap: u32 = ring.capacity_frames
+    let mask: u32 = ring.mask
+    let base: u64 = plane_base(ring, channel)
+    let src_len: u32 = if src.len() < batch.frames.to_u64() {
+        src.len().to_u32()
+    } else {
+        batch.frames
+    }
+    let idx: u32 = batch.start & mask
+    let first_avail: u32 = cap - idx
+    let n1: u32 = if first_avail < src_len { first_avail } else { src_len }
+    for i in 0..n1.to_u64() {
+        write_slot_f32(ring, base, idx + i.to_u32(), src[i])
+    }
+    let n2: u32 = src_len - n1
+    for i in 0..n2.to_u64() {
+        write_slot_f32(ring, base, i.to_u32(), src[n1.to_u64() + i])
+    }
+    for f in src_len..batch.frames {
+        let slot: u32 = wrap_add_u32(batch.start, f) & mask
+        ring.samples[base + slot.to_u64()].store(0u32, .Relaxed)
+    }
+    src_len
+}
+
+/// Producer: publishes a reserved `WriteBatch` if the epoch has not changed since `begin_write`.
+/// Returns `false` if a consumer `flush()` advanced the epoch mid-write.
+pub fn AudioRing.commit_write(ring: AudioRing, batch: AudioRing.WriteBatch) -> bool {
+    let expected: u64 = pack_write_state(batch.epoch, batch.start)
+    if batch.frames == 0u32 {
+        return ring.write_state.value.load(.Acquire) == expected
+    }
+    let desired: u64 = pack_write_state(batch.epoch, wrap_add_u32(batch.start, batch.frames))
+    let (_, ok): (u64, bool) = ring.write_state.value.compare_exchange(
+        expected,
+        desired,
+        .AcqRel,
+        .Acquire,
+    )
+    ok
+}
+
+/// Producer: writes complete interleaved `f32` frames (`src.len() / channels`) into the ring.
+pub fn AudioRing.push_interleaved(ring: AudioRing, src: [f32]) -> AudioRing.PushStatus {
+    let ch_u64: u64 = ring.channels.to_u64()
+    let req_u64: u64 = src.len() / ch_u64
+    let req: u32 = if req_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { req_u64.to_u32() }
+    if req == 0u32 {
+        return .Written { frames: 0u32, dropped: 0u32 }
+    }
+    let batch: AudioRing.WriteBatch = ring.begin_write(req)
+    let take: u32 = batch.frames
+    if take == 0u32 {
+        return .Written { frames: 0u32, dropped: req }
+    }
+    let mask: u32 = ring.mask
+    let cap_u64: u64 = ring.capacity_frames.to_u64()
+    for f in 0..take {
+        let slot_u64: u64 = (wrap_add_u32(batch.start, f) & mask).to_u64()
+        let src_off: u64 = f.to_u64() * ch_u64
+        for c in 0..ch_u64 {
+            ring.samples[c * cap_u64 + slot_u64].store(src[src_off + c].to_bits(), .Relaxed)
+        }
+    }
+    if !ring.commit_write(batch) {
+        return .EpochReset
+    }
+    .Written { frames: take, dropped: req - take }
+}
+
+/// Consumer: reserves up to `max_frames` unread frames without advancing `read_pos` yet.
+pub fn AudioRing.begin_read(ring: AudioRing, max_frames: u32) -> AudioRing.ReadBatch {
+    let r: u32 = ring.read_pos.value.load(.Relaxed)
+    let ws: u64 = ring.write_state.value.load(.Acquire)
+    let epoch: u32 = unpack_epoch(ws)
+    let w: u32 = unpack_write_pos(ws)
+    let avail: u32 = wrap_sub_u32(w, r)
+    let take: u32 = if max_frames < avail { max_frames } else { avail }
+    AudioRing.ReadBatch { epoch, start: r, frames: take }
+}
+
+/// Consumer: reads one planar channel from a reserved `ReadBatch` into `dst`.
+pub fn AudioRing.read_plane_into(
+    ring: AudioRing,
+    batch: AudioRing.ReadBatch,
+    channel: u16,
+    mut dst: [f32],
+) -> u32 {
+    if channel >= ring.channels || batch.frames == 0u32 || dst.len() == 0u64 {
+        return 0u32
+    }
+    let cap: u32 = ring.capacity_frames
+    let mask: u32 = ring.mask
+    let base: u64 = plane_base(ring, channel)
+    let take: u32 = if dst.len() < batch.frames.to_u64() {
+        dst.len().to_u32()
+    } else {
+        batch.frames
+    }
+    let idx: u32 = batch.start & mask
+    let first_avail: u32 = cap - idx
+    let n1: u32 = if first_avail < take { first_avail } else { take }
+    for i in 0..n1.to_u64() {
+        dst[i] = read_slot_f32(ring, base, idx + i.to_u32())
+    }
+    let n2: u32 = take - n1
+    for i in 0..n2.to_u64() {
+        dst[n1.to_u64() + i] = read_slot_f32(ring, base, i.to_u32())
+    }
+    take
+}
+
+/// Consumer: releases the first `consumed` frames of a reserved `ReadBatch`.
+/// Returns `false` without modifying `read_pos` if `flush()` invalidated `batch` or if
+/// `read_pos` no longer matches `batch.start`.
+pub fn AudioRing.commit_read_prefix(
+    ring: AudioRing,
+    batch: AudioRing.ReadBatch,
+    consumed: u32,
+) -> bool {
+    let cur_epoch: u32 = unpack_epoch(ring.write_state.value.load(.Acquire))
+    if cur_epoch != batch.epoch {
+        return false
+    }
+    if ring.read_pos.value.load(.Relaxed) != batch.start {
+        return false
+    }
+    let take: u32 = if consumed < batch.frames { consumed } else { batch.frames }
+    if take > 0u32 {
+        ring.read_pos.value.store(wrap_add_u32(batch.start, take), .Release)
+    }
+    true
+}
+
+/// Consumer: releases all frames of a reserved `ReadBatch`. Returns `false` if expired.
+@inline
+pub fn AudioRing.commit_read(ring: AudioRing, batch: AudioRing.ReadBatch) -> bool {
+    ring.commit_read_prefix(batch, batch.frames)
+}
+
+/// Consumer: pops up to `dst.len() / channels` interleaved `f32` frames into `dst`.
+pub fn AudioRing.pop_interleaved_into(ring: AudioRing, mut dst: [f32]) -> u32 {
+    let ch_u64: u64 = ring.channels.to_u64()
+    let req_u64: u64 = dst.len() / ch_u64
+    let req: u32 = if req_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { req_u64.to_u32() }
+    if req == 0u32 {
+        return 0u32
+    }
+    let batch: AudioRing.ReadBatch = ring.begin_read(req)
+    let take: u32 = batch.frames
+    if take == 0u32 {
+        return 0u32
+    }
+    let mask: u32 = ring.mask
+    let cap_u64: u64 = ring.capacity_frames.to_u64()
+    for f in 0..take {
+        let slot_u64: u64 = (wrap_add_u32(batch.start, f) & mask).to_u64()
+        let dst_off: u64 = f.to_u64() * ch_u64
+        for c in 0..ch_u64 {
+            dst[dst_off + c] = std.f32.from_bits(ring.samples[c * cap_u64 + slot_u64].load(.Relaxed))
+        }
+    }
+    let _ = ring.commit_read(batch)
+    take
+}
+
+/// Consumer: reads one sample from a reserved `ReadBatch` at frame offset `frame` and `channel`.
+@inline
+priv fn ring_batch_sample(ring: AudioRing, batch: AudioRing.ReadBatch, frame: u32, channel: u16) -> f32 {
+    let slot_u64: u64 = (wrap_add_u32(batch.start, frame) & ring.mask).to_u64()
+    let base: u64 = channel.to_u64() * ring.capacity_frames.to_u64()
+    std.f32.from_bits(ring.samples[base + slot_u64].load(.Relaxed))
+}
+
+/// Consumer: zeroes and discards up to `max_frames` oldest unread frames without advancing epoch.
+pub fn AudioRing.discard_oldest(ring: AudioRing, max_frames: u32) -> u32 {
+    if max_frames == 0u32 {
+        return 0u32
+    }
+    let batch: AudioRing.ReadBatch = ring.begin_read(max_frames)
+    let take: u32 = batch.frames
+    if take == 0u32 {
+        return 0u32
+    }
+    zero_ring_span(ring, batch.start, take)
+    let _ = ring.commit_read(batch)
+    take
+}
+
+/// Consumer: discards leading frames whose finite samples all satisfy `|sample| <= threshold`
+/// (treating non-finite samples as `0.0`), stopping before the first non-silent frame.
+pub fn AudioRing.discard_leading_silence(
+    ring: AudioRing,
+    threshold: f32,
+    max_frames: u32,
+) -> AudioRing.SilenceScan {
+    discard_leading_silence_keeping(ring, threshold, max_frames, 0u32)
+}
+
+/// Consumer: like `discard_leading_silence`, but when signal is present keeps at least
+/// `min_keep_on_signal` frames (if `avail >= min_keep_on_signal`) so a mid-block onset does not
+/// dip below the priming target and trigger an unnecessary wait.
+priv fn discard_leading_silence_keeping(
+    ring: AudioRing,
+    threshold: f32,
+    max_frames: u32,
+    min_keep_on_signal: u32,
+) -> AudioRing.SilenceScan {
+    let batch: AudioRing.ReadBatch = ring.begin_read(max_frames)
+    let avail: u32 = batch.frames
+    if avail == 0u32 {
+        return .AllSilent { discarded: 0u32 }
+    }
+    let ch_u64: u64 = ring.channels.to_u64()
+    let cap_u64: u64 = ring.capacity_frames.to_u64()
+    let mask: u32 = ring.mask
+    let limit: f32 = if threshold.is_finite() && threshold >= 0.0f32 { threshold } else { 0.0f32 }
+    for f in 0..avail {
+        let slot_u64: u64 = (wrap_add_u32(batch.start, f) & mask).to_u64()
+        let has_signal: bool = false
+        for c in 0..ch_u64 {
+            let s: f32 = std.f32.from_bits(ring.samples[c * cap_u64 + slot_u64].load(.Relaxed))
+            if s.is_finite() && s.abs() > limit {
+                has_signal = true
+            }
+        }
+        if has_signal {
+            let discard: u32 = if min_keep_on_signal > 0u32 && avail >= min_keep_on_signal {
+                let max_drop: u32 = avail - min_keep_on_signal
+                if f < max_drop { f } else { max_drop }
+            } else {
+                f
+            }
+            if discard > 0u32 {
+                zero_ring_span(ring, batch.start, discard)
+                let _ = ring.commit_read_prefix(batch, discard)
+            }
+            return .SignalFound { discarded: discard }
+        }
+    }
+    zero_ring_span(ring, batch.start, avail)
+    let _ = ring.commit_read(batch)
+    .AllSilent { discarded: avail }
+}
+
+/// Consumer: wait-free epoch advance that zeroes every committed unread frame `[read_pos, write_pos)`
+/// and discards them before advancing `read_pos`. Any concurrent in-flight producer write from the
+/// previous epoch is atomically rejected on commit, and any open `ReadBatch` is invalidated.
+pub fn AudioRing.flush(ring: AudioRing) -> AudioRing.FlushReport {
+    let prev_ws: u64 = ring.write_state.value.fetch_add(1u64 << 32u64, .AcqRel)
+    let new_epoch: u32 = wrap_add_u32(unpack_epoch(prev_ws), 1u32)
+    let w: u32 = unpack_write_pos(prev_ws)
+    let r: u32 = ring.read_pos.value.load(.Relaxed)
+    let discarded: u32 = wrap_sub_u32(w, r)
+    if discarded > 0u32 {
+        zero_ring_span(ring, r, discarded)
+        ring.read_pos.value.store(w, .Release)
+    }
+    AudioRing.FlushReport { epoch: new_epoch, discarded_frames: discarded }
+}
