@@ -1,0 +1,1913 @@
+namespace bleed.coreaudio
+
+// Core Audio constants verified against Apple macOS SDK headers (AudioHardware.h / AudioHardwareBase.h).
+priv const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1u32
+priv const K_AUDIO_OBJECT_UNKNOWN: u32 = 0u32
+priv const K_AUDIO_HARDWARE_NO_ERROR: i32 = 0i32
+
+// Property scopes & elements
+priv const K_SCOPE_GLOBAL: u32 = 0x676C_6F62u32 // 'glob'
+priv const K_SCOPE_INPUT: u32 = 0x696E_7074u32 // 'inpt'
+priv const K_SCOPE_OUTPUT: u32 = 0x6F75_7470u32 // 'outp'
+priv const K_ELEMENT_MAIN: u32 = 0u32
+
+// System / Hardware property selectors
+priv const K_PROP_DEVICES: u32 = 0x6465_7623u32 // 'dev#'
+priv const K_PROP_DEFAULT_INPUT_DEVICE: u32 = 0x6449_6E20u32 // 'dIn '
+priv const K_PROP_DEFAULT_OUTPUT_DEVICE: u32 = 0x644F_7574u32 // 'dOut'
+priv const K_PROP_TRANSLATE_UID_TO_DEVICE: u32 = 0x7569_6464u32 // 'uidd'
+priv const K_PROP_PROCESS_OBJECT_LIST: u32 = 0x7072_7323u32 // 'prs#'
+priv const K_PROP_TRANSLATE_PID_TO_PROCESS: u32 = 0x6964_3270u32 // 'id2p'
+
+// Device / Object / Stream property selectors
+priv const K_PROP_OBJECT_NAME: u32 = 0x6C6E_616Du32 // 'lnam'
+priv const K_PROP_ELEMENT_NAME: u32 = 0x6C63_686Eu32 // 'lchn' (same as kAudioDevicePropertyChannelNameCFString)
+priv const K_PROP_DEVICE_UID: u32 = 0x7569_6420u32 // 'uid '
+priv const K_PROP_TRANSPORT_TYPE: u32 = 0x7472_616Eu32 // 'tran'
+priv const K_PROP_STREAMS: u32 = 0x7374_6D23u32 // 'stm#'
+priv const K_PROP_NOMINAL_SAMPLE_RATE: u32 = 0x6E73_7274u32 // 'nsrt'
+priv const K_PROP_AVAILABLE_SAMPLE_RATES: u32 = 0x6E73_7223u32 // 'nsr#'
+priv const K_PROP_BUFFER_FRAME_SIZE: u32 = 0x6673_697Au32 // 'fsiz'
+priv const K_PROP_BUFFER_FRAME_SIZE_RANGE: u32 = 0x6673_7A23u32 // 'fsz#'
+priv const K_PROP_STREAM_CONFIGURATION: u32 = 0x736C_6179u32 // 'slay'
+priv const K_PROP_IO_PROC_STREAM_USAGE: u32 = 0x7375_7365u32 // 'suse'
+priv const K_PROP_STREAM_VIRTUAL_FORMAT: u32 = 0x7366_6D74u32 // 'sfmt'
+
+// Process object property selectors
+priv const K_PROP_PROCESS_PID: u32 = 0x7070_6964u32 // 'ppid'
+priv const K_PROP_PROCESS_BUNDLE_ID: u32 = 0x7062_6964u32 // 'pbid'
+priv const K_PROP_PROCESS_IS_RUNNING_INPUT: u32 = 0x7069_7269u32 // 'piri'
+priv const K_PROP_PROCESS_IS_RUNNING_OUTPUT: u32 = 0x7069_726Fu32 // 'piro'
+
+// Tap object property selectors
+priv const K_PROP_TAP_UID: u32 = 0x7475_6964u32 // 'tuid'
+priv const K_PROP_TAP_FORMAT: u32 = 0x7466_6D74u32 // 'tfmt'
+
+// Linear PCM Float32 format constants (CoreAudioBaseTypes.h)
+priv const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6C70_636Du32 // 'lpcm'
+priv const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1u32
+priv const K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN: u32 = 2u32
+priv const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 8u32
+priv const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 32u32
+
+// CoreFoundation UTF-8 encoding
+priv const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100u32
+
+// Bounded micro-fade drain wait on `close_route` (1 ms poll; quantum-scaled 50..=400 ms).
+priv const CLOSE_DRAIN_MIN_POLLS: u32 = 50u32
+priv const CLOSE_DRAIN_MAX_POLLS: u32 = 400u32
+priv const CLOSE_DRAIN_POLL_USEC: u32 = 1000u32
+
+// AudioBufferList layout constants (macOS 64-bit: mNumberBuffers @ 0, mBuffers[0] @ 8, stride 16)
+priv const ABL_BUFFERS_OFFSET: u64 = 8u64
+priv const AUDIO_BUFFER_SIZE: u64 = 16u64
+priv const AUDIO_BUFFER_DATA_BYTES_OFFSET: u64 = 4u64
+priv const AUDIO_BUFFER_DATA_PTR_OFFSET: u64 = 8u64
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct AudioObjectPropertyAddress {
+    priv selector: u32,
+    priv scope: u32,
+    priv element: u32,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct AudioValueRangeRaw {
+    priv minimum: f64,
+    priv maximum: f64,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct AudioStreamBasicDescriptionRaw {
+    priv sample_rate: f64,
+    priv format_id: u32,
+    priv format_flags: u32,
+    priv bytes_per_packet: u32,
+    priv frames_per_packet: u32,
+    priv bytes_per_frame: u32,
+    priv channels_per_frame: u32,
+    priv bits_per_channel: u32,
+    priv reserved: u32,
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct ObjcClass {
+    priv raw: u64,
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct ObjcSel {
+    priv raw: u64,
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct ObjcRef {
+    priv raw: u64,
+}
+
+@repr(transparent)
+priv linear struct ObjcOwned {
+    priv raw: u64,
+}
+
+@repr(transparent)
+priv linear struct PoolToken {
+    priv raw: u64,
+}
+
+@repr(transparent)
+priv linear struct CfRef {
+    priv raw: u64,
+}
+
+pub extern service Hal {
+    fn get_pid() -> i32 = "getpid"
+    fn sleep_usec(usec: u32) -> i32 = "usleep"
+
+    fn object_has_property(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+    ) -> u8 = "AudioObjectHasProperty"
+
+    fn object_get_property_data_size(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        mut out_size: u32,
+    ) -> i32 = "AudioObjectGetPropertyDataSize"
+
+    fn object_get_property_data(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        @ptr mut out_data: [u8],
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_get_property_data_u32(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        mut out_val: u32,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_get_property_data_i32(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        mut out_val: i32,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_get_property_data_f64(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        mut out_val: f64,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_get_property_data_range(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        mut out_val: AudioValueRangeRaw,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_get_property_data_asbd(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        mut out_val: AudioStreamBasicDescriptionRaw,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_get_property_data_cf(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        mut out_cf: u64,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_get_property_data_with_u64_qual_u32(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        mut qualifier: u64,
+        mut io_size: u32,
+        mut out_val: u32,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_get_property_data_with_i32_qual_u32(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        mut qualifier: i32,
+        mut io_size: u32,
+        mut out_val: u32,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn object_set_property_data_u32(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        data_size: u32,
+        mut val: u32,
+    ) -> i32 = "AudioObjectSetPropertyData"
+
+    fn object_set_property_data_bytes(
+        object_id: u32,
+        address: AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: Option<std.ffi.Ptr<u8>>,
+        data_size: u32,
+        @ptr data: [u8],
+    ) -> i32 = "AudioObjectSetPropertyData"
+
+    fn create_process_tap(
+        description: ObjcRef,
+        mut out_tap_id: u32,
+    ) -> i32 = "AudioHardwareCreateProcessTap"
+
+    fn destroy_process_tap(tap_id: u32) -> i32 = "AudioHardwareDestroyProcessTap"
+
+    fn create_aggregate_device(
+        description: ObjcRef,
+        mut out_device_id: u32,
+    ) -> i32 = "AudioHardwareCreateAggregateDevice"
+
+    fn destroy_aggregate_device(device_id: u32) -> i32 = "AudioHardwareDestroyAggregateDevice"
+
+    fn device_create_io_proc_id(
+        device_id: u32,
+        proc_cb: std.ffi.CFn<
+            fn(
+                u32,
+                Option<std.ffi.Ptr<u8>>,
+                Option<std.ffi.Ptr<u8>>,
+                Option<std.ffi.Ptr<u8>>,
+                Option<std.ffi.MutPtr<u8>>,
+                Option<std.ffi.Ptr<u8>>,
+                Option<std.ffi.MutPtr<u8>>,
+            ) -> i32,
+        >,
+        client_data: u64,
+        mut out_proc_id: u64,
+    ) -> i32 = "AudioDeviceCreateIOProcID"
+
+    fn device_destroy_io_proc_id(device_id: u32, io_proc_id: u64) -> i32 = "AudioDeviceDestroyIOProcID"
+    fn device_start(device_id: u32, io_proc_id: u64) -> i32 = "AudioDeviceStart"
+    fn device_stop(device_id: u32, io_proc_id: u64) -> i32 = "AudioDeviceStop"
+
+    fn cf_release(cf: u64) = "CFRelease"
+    fn cf_string_length(s: u64) -> i64 = "CFStringGetLength"
+    fn cf_string_max_size(length: i64, encoding: u32) -> i64 = "CFStringGetMaximumSizeForEncoding"
+    fn cf_string_get_cstr(
+        s: u64,
+        @ptr mut buf: [u8],
+        buf_size: i64,
+        encoding: u32,
+    ) -> u8 = "CFStringGetCString"
+
+    @c_symbol("bleed_coreaudio_io_proc")
+    fn io_proc_symbol() -> std.ffi.CFn<
+        fn(
+            u32,
+            Option<std.ffi.Ptr<u8>>,
+            Option<std.ffi.Ptr<u8>>,
+            Option<std.ffi.Ptr<u8>>,
+            Option<std.ffi.MutPtr<u8>>,
+            Option<std.ffi.Ptr<u8>>,
+            Option<std.ffi.MutPtr<u8>>,
+        ) -> i32,
+    >
+}
+
+pub extern service Objc {
+    fn pool_push() -> Option<PoolToken> = "objc_autoreleasePoolPush"
+    fn pool_pop(token: PoolToken) = "objc_autoreleasePoolPop"
+    fn objc_release(obj: u64) = "objc_release"
+    fn sel_register(name: std.ffi.CStr) -> ObjcSel = "sel_registerName"
+
+    @objc_class("CATapDescription") fn catap_cls() -> ObjcClass
+    @objc_class("NSString") fn nsstring_cls() -> ObjcClass
+    @objc_class("NSNumber") fn nsnumber_cls() -> ObjcClass
+    @objc_class("NSMutableArray") fn nsarray_cls() -> ObjcClass
+    @objc_class("NSMutableDictionary") fn nsdict_cls() -> ObjcClass
+    @objc_class("NSUUID") fn nsuuid_cls() -> ObjcClass
+    @objc_class("NSBundle") fn nsbundle_cls() -> ObjcClass
+
+    @objc("instancesRespondToSelector:") fn instances_respond(cls: ObjcClass, sel: ObjcSel) -> u8
+    @objc("alloc") fn alloc_obj(cls: ObjcClass) -> Option<ObjcOwned>
+    @objc("initStereoMixdownOfProcesses:") fn init_stereo_mixdown(obj: ObjcRef, procs: ObjcRef) -> Option<ObjcOwned>
+    @objc("initMonoMixdownOfProcesses:") fn init_mono_mixdown(obj: ObjcRef, procs: ObjcRef) -> Option<ObjcOwned>
+    @objc("initStereoGlobalTapButExcludeProcesses:") fn init_stereo_global(obj: ObjcRef, procs: ObjcRef) -> Option<ObjcOwned>
+    @objc("initMonoGlobalTapButExcludeProcesses:") fn init_mono_global(obj: ObjcRef, procs: ObjcRef) -> Option<ObjcOwned>
+
+    @objc("setName:") fn tap_set_name(tap: ObjcRef, name: ObjcRef)
+    @objc("setPrivate:") fn tap_set_private(tap: ObjcRef, flag: u8)
+    @objc("isPrivate") fn tap_is_private(tap: ObjcRef) -> u8
+    @objc("setMuteBehavior:") fn tap_set_mute_behavior(tap: ObjcRef, behavior: i64)
+    @objc("isMuted") fn tap_is_muted(tap: ObjcRef) -> i64
+    @objc("setBundleIDs:") fn tap_set_bundle_ids(tap: ObjcRef, ids: ObjcRef)
+    @objc("setProcessRestoreEnabled:") fn tap_set_process_restore(tap: ObjcRef, flag: u8)
+    @objc("isProcessRestoreEnabled") fn tap_is_process_restore(tap: ObjcRef) -> u8
+
+    @objc("stringWithUTF8String:") fn nsstring_utf8(cls: ObjcClass, s: std.ffi.CStr) -> Option<ObjcRef>
+    @objc("numberWithUnsignedInt:") fn nsnumber_u32(cls: ObjcClass, v: u32) -> Option<ObjcRef>
+    @objc("numberWithBool:") fn nsnumber_bool(cls: ObjcClass, v: u8) -> Option<ObjcRef>
+    @objc("arrayWithCapacity:") fn nsarray_with_cap(cls: ObjcClass, cap: u64) -> Option<ObjcRef>
+    @objc("addObject:") fn nsarray_add(arr: ObjcRef, obj: ObjcRef)
+    @objc("dictionaryWithCapacity:") fn nsdict_with_cap(cls: ObjcClass, cap: u64) -> Option<ObjcRef>
+    @objc("setObject:forKey:") fn nsdict_set(dict: ObjcRef, obj: ObjcRef, key: ObjcRef)
+    @objc("UUID") fn nsuuid_new(cls: ObjcClass) -> Option<ObjcRef>
+    @objc("UUIDString") fn nsuuid_string(uuid: ObjcRef) -> Option<ObjcRef>
+    @objc("mainBundle") fn nsbundle_main(cls: ObjcClass) -> Option<ObjcRef>
+    @objc("bundleIdentifier") fn nsbundle_identifier(bundle: ObjcRef) -> Option<ObjcRef>
+}
+
+priv fn release_cf(move cf: CfRef) needs { Hal } {
+    let CfRef { raw } = cf
+    if raw != 0u64 {
+        Hal.cf_release(raw)
+    }
+}
+
+priv fn release_objc(move obj: ObjcOwned) needs { Objc } {
+    let ObjcOwned { raw } = obj
+    if raw != 0u64 {
+        Objc.objc_release(raw)
+    }
+}
+
+priv fn unwrap_objc_raw(move obj: ObjcOwned) -> ObjcRef {
+    let ObjcOwned { raw } = obj
+    ObjcRef { raw }
+}
+
+priv fn objc_as_ref(obj: ObjcOwned) -> ObjcRef {
+    ObjcRef { raw: obj.raw }
+}
+
+priv fn with_autorelease_pool<R: ?Discard>(
+    body: || -> R from { body } fails E,
+) -> R needs { Objc } fails E {
+    let tok: PoolToken = match Objc.pool_push() {
+        .Some(t) => t,
+        .None => PoolToken { raw: 0u64 },
+    }
+    defer {
+        let valid: bool = tok.raw != 0u64
+        if valid {
+            Objc.pool_pop(tok)
+        }
+        let PoolToken { raw } = tok
+        let _ = raw
+    }
+    body()?
+}
+
+priv fn prop_addr(selector: u32, scope: u32, element: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { selector, scope, element }
+}
+
+priv fn read_le_u32(bytes: [u8], offset: u64) -> u32 {
+    let b0: u32 = bytes[offset].to_u32()
+    let b1: u32 = bytes[offset + 1u64].to_u32() << 8u32
+    let b2: u32 = bytes[offset + 2u64].to_u32() << 16u32
+    let b3: u32 = bytes[offset + 3u64].to_u32() << 24u32
+    b0 | b1 | b2 | b3
+}
+
+priv fn write_le_u32_bytes(mut bytes: [u8], offset: u64, value: u32) {
+    bytes[offset] = (value & 0xFFu32).to_u8()
+    bytes[offset + 1u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    bytes[offset + 2u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    bytes[offset + 3u64] = ((value >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn write_le_u64_bytes(mut bytes: [u8], offset: u64, value: u64) {
+    write_le_u32_bytes(mut bytes, offset, (value & 0xFFFF_FFFFu64).to_u32())
+    write_le_u32_bytes(mut bytes, offset + 4u64, (value >> 32u64).to_u32())
+}
+
+priv fn read_le_f64(bytes: [u8], offset: u64) -> f64 {
+    let lo: u64 = read_le_u32(bytes, offset).to_u64()
+    let hi: u64 = read_le_u32(bytes, offset + 4u64).to_u64() << 32u64
+    std.f64.from_bits(lo | hi)
+}
+
+priv fn cf_string_to_str(cf_raw: u64) -> Option<str> needs { Hal } {
+    if cf_raw == 0u64 {
+        return .None
+    }
+    let len: i64 = Hal.cf_string_length(cf_raw)
+    if len <= 0i64 {
+        return .Some("")
+    }
+    let max_bytes: i64 = Hal.cf_string_max_size(len, K_CF_STRING_ENCODING_UTF8) + 1i64
+    if max_bytes <= 1i64 || max_bytes > 65536i64 {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled(max_bytes.to_u64(), 0u8)
+    let ok: u8 = Hal.cf_string_get_cstr(
+        cf_raw,
+        mut buf[0..buf.len()],
+        max_bytes,
+        K_CF_STRING_ENCODING_UTF8,
+    )
+    if ok == 0u8 {
+        return .None
+    }
+    let nul_idx: u64 = buf.len()
+    for i in 0..buf.len() {
+        if buf[i] == 0u8 {
+            nul_idx = i
+            break
+        }
+    }
+    let decoded: Option<str> = try {
+        .Some(std.bytes.to_str(buf[0..nul_idx])?)
+    } catch {
+        std.Malformed => .None,
+    }
+    decoded
+}
+
+priv fn get_cf_string_property(
+    object_id: u32,
+    address: AudioObjectPropertyAddress,
+) -> Option<str> needs { Hal } {
+    if Hal.object_has_property(object_id, address) == 0u8 {
+        return .None
+    }
+    let io_size: u32 = 8u32
+    let raw_cf: u64 = 0u64
+    let st: i32 = Hal.object_get_property_data_cf(
+        object_id,
+        address,
+        0u32,
+        .None,
+        mut io_size,
+        mut raw_cf,
+    )
+    if st != K_AUDIO_HARDWARE_NO_ERROR || raw_cf == 0u64 {
+        return .None
+    }
+    let owned_cf: CfRef = CfRef { raw: raw_cf }
+    defer release_cf(move owned_cf)
+    cf_string_to_str(owned_cf.raw)
+}
+
+priv fn get_u32_property(object_id: u32, address: AudioObjectPropertyAddress) -> Option<u32> needs { Hal } {
+    if Hal.object_has_property(object_id, address) == 0u8 {
+        return .None
+    }
+    let io_size: u32 = 4u32
+    let val: u32 = 0u32
+    let st: i32 = Hal.object_get_property_data_u32(
+        object_id,
+        address,
+        0u32,
+        .None,
+        mut io_size,
+        mut val,
+    )
+    if st != K_AUDIO_HARDWARE_NO_ERROR {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn get_i32_property(object_id: u32, address: AudioObjectPropertyAddress) -> Option<i32> needs { Hal } {
+    if Hal.object_has_property(object_id, address) == 0u8 {
+        return .None
+    }
+    let io_size: u32 = 4u32
+    let val: i32 = 0i32
+    let st: i32 = Hal.object_get_property_data_i32(
+        object_id,
+        address,
+        0u32,
+        .None,
+        mut io_size,
+        mut val,
+    )
+    if st != K_AUDIO_HARDWARE_NO_ERROR {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn get_f64_property(object_id: u32, address: AudioObjectPropertyAddress) -> Option<f64> needs { Hal } {
+    if Hal.object_has_property(object_id, address) == 0u8 {
+        return .None
+    }
+    let io_size: u32 = 8u32
+    let val: f64 = 0.0f64
+    let st: i32 = Hal.object_get_property_data_f64(
+        object_id,
+        address,
+        0u32,
+        .None,
+        mut io_size,
+        mut val,
+    )
+    if st != K_AUDIO_HARDWARE_NO_ERROR {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn get_asbd_property(
+    object_id: u32,
+    address: AudioObjectPropertyAddress,
+) -> AudioStreamBasicDescriptionRaw needs { Hal } fails { Error } {
+    if Hal.object_has_property(object_id, address) == 0u8 {
+        fail .UnsupportedStreamFormat { detail: "stream format property unavailable" }
+    }
+    let asbd: AudioStreamBasicDescriptionRaw = AudioStreamBasicDescriptionRaw {
+        sample_rate: 0.0f64,
+        format_id: 0u32,
+        format_flags: 0u32,
+        bytes_per_packet: 0u32,
+        frames_per_packet: 0u32,
+        bytes_per_frame: 0u32,
+        channels_per_frame: 0u32,
+        bits_per_channel: 0u32,
+        reserved: 0u32,
+    }
+    let io_size: u32 = 40u32
+    let st: i32 = Hal.object_get_property_data_asbd(
+        object_id,
+        address,
+        0u32,
+        .None,
+        mut io_size,
+        mut asbd,
+    )
+    if st != K_AUDIO_HARDWARE_NO_ERROR || io_size < 40u32 {
+        fail .CoreAudio { operation: "AudioObjectGetPropertyData(ASBD)", os_status: st }
+    }
+    asbd
+}
+
+priv fn verify_float32_lpcm(asbd: AudioStreamBasicDescriptionRaw, label: str) fails { Error } {
+    if asbd.format_id != K_AUDIO_FORMAT_LINEAR_PCM {
+        fail .UnsupportedStreamFormat { detail: "${label} is not Linear PCM" }
+    }
+    if (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) == 0u32 || asbd.bits_per_channel != 32u32 {
+        fail .UnsupportedStreamFormat { detail: "${label} is not 32-bit float PCM" }
+    }
+    if (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN) != 0u32 {
+        fail .UnsupportedStreamFormat { detail: "${label} is big-endian; expected native little-endian" }
+    }
+    if (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_PACKED) == 0u32 {
+        fail .UnsupportedStreamFormat { detail: "${label} is not packed 32-bit float PCM" }
+    }
+    if asbd.channels_per_frame == 0u32 {
+        fail .UnsupportedStreamFormat { detail: "${label} reports zero channels per frame" }
+    }
+    let non_interleaved: bool = (asbd.format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0u32
+    let expected_bpf: u32 = if non_interleaved { 4u32 } else { asbd.channels_per_frame.saturating_mul(4u32) }
+    if asbd.bytes_per_frame != expected_bpf {
+        fail .UnsupportedStreamFormat { detail: "${label} has unexpected bytes_per_frame stride" }
+    }
+}
+
+priv fn get_u32_list_property(
+    object_id: u32,
+    address: AudioObjectPropertyAddress,
+) -> Vec<u32> needs { Hal } fails { Error } {
+    if Hal.object_has_property(object_id, address) == 0u8 {
+        return []
+    }
+    let byte_size: u32 = 0u32
+    let st_sz: i32 = Hal.object_get_property_data_size(
+        object_id,
+        address,
+        0u32,
+        .None,
+        mut byte_size,
+    )
+    if st_sz != K_AUDIO_HARDWARE_NO_ERROR {
+        fail .CoreAudio { operation: "AudioObjectGetPropertyDataSize", os_status: st_sz }
+    }
+    if byte_size < 4u32 {
+        return []
+    }
+    let bytes: Vec<u8> = Vec.filled(byte_size.to_u64(), 0u8)
+    let io_size: u32 = byte_size
+    let st: i32 = Hal.object_get_property_data(
+        object_id,
+        address,
+        0u32,
+        .None,
+        mut io_size,
+        mut bytes[0..bytes.len()],
+    )
+    if st != K_AUDIO_HARDWARE_NO_ERROR {
+        fail .CoreAudio { operation: "AudioObjectGetPropertyData", os_status: st }
+    }
+    let count: u64 = (io_size / 4u32).to_u64()
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(read_le_u32(bytes.view_of(), i * 4u64))
+    }
+    out
+}
+
+priv fn get_sample_rate_ranges(device_id: u32) -> Vec<SampleRateRange> needs { Hal } {
+    let addr: AudioObjectPropertyAddress = prop_addr(
+        K_PROP_AVAILABLE_SAMPLE_RATES,
+        K_SCOPE_GLOBAL,
+        K_ELEMENT_MAIN,
+    )
+    if Hal.object_has_property(device_id, addr) == 0u8 {
+        return []
+    }
+    let byte_size: u32 = 0u32
+    if Hal.object_get_property_data_size(device_id, addr, 0u32, .None, mut byte_size) != K_AUDIO_HARDWARE_NO_ERROR {
+        return []
+    }
+    if byte_size < 16u32 {
+        return []
+    }
+    let bytes: Vec<u8> = Vec.filled(byte_size.to_u64(), 0u8)
+    let io_size: u32 = byte_size
+    if Hal.object_get_property_data(device_id, addr, 0u32, .None, mut io_size, mut bytes[0..bytes.len()]) != K_AUDIO_HARDWARE_NO_ERROR {
+        return []
+    }
+    let count: u64 = (io_size / 16u32).to_u64()
+    let out: Vec<SampleRateRange> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off: u64 = i * 16u64
+        out.push(SampleRateRange {
+            min_hz: read_le_f64(bytes.view_of(), off),
+            max_hz: read_le_f64(bytes.view_of(), off + 8u64),
+        })
+    }
+    out
+}
+
+priv fn get_buffer_frame_range(device_id: u32) -> BufferFrameRange needs { Hal } {
+    let addr: AudioObjectPropertyAddress = prop_addr(
+        K_PROP_BUFFER_FRAME_SIZE_RANGE,
+        K_SCOPE_OUTPUT,
+        K_ELEMENT_MAIN,
+    )
+    let raw: AudioValueRangeRaw = AudioValueRangeRaw { minimum: 0.0f64, maximum: 0.0f64 }
+    let io_size: u32 = 16u32
+    if Hal.object_has_property(device_id, addr) != 0u8 {
+        if Hal.object_get_property_data_range(device_id, addr, 0u32, .None, mut io_size, mut raw) == K_AUDIO_HARDWARE_NO_ERROR {
+            if raw.maximum >= raw.minimum && raw.minimum > 0.0f64 {
+                return BufferFrameRange {
+                    min_frames: raw.minimum.to_u32(),
+                    max_frames: raw.maximum.to_u32(),
+                }
+            }
+        }
+    }
+    let global_addr: AudioObjectPropertyAddress = prop_addr(
+        K_PROP_BUFFER_FRAME_SIZE_RANGE,
+        K_SCOPE_GLOBAL,
+        K_ELEMENT_MAIN,
+    )
+    let io_size2: u32 = 16u32
+    if Hal.object_has_property(device_id, global_addr) != 0u8 {
+        if Hal.object_get_property_data_range(device_id, global_addr, 0u32, .None, mut io_size2, mut raw) == K_AUDIO_HARDWARE_NO_ERROR {
+            if raw.maximum >= raw.minimum && raw.minimum > 0.0f64 {
+                return BufferFrameRange {
+                    min_frames: raw.minimum.to_u32(),
+                    max_frames: raw.maximum.to_u32(),
+                }
+            }
+        }
+    }
+    BufferFrameRange { min_frames: 16u32, max_frames: 4096u32 }
+}
+
+/// Checked `kAudioDevicePropertyStreamConfiguration` query returning `Ok((total_channels, buffer_count))`
+/// or `Err(os_status)` on HAL errors so route setup never silently falls back to buffer offset 0.
+priv fn get_stream_configuration_counts_checked(
+    device_id: u32,
+    scope: u32,
+) -> Result<(u16, u32), i32> needs { Hal } {
+    let addr: AudioObjectPropertyAddress = prop_addr(
+        K_PROP_STREAM_CONFIGURATION,
+        scope,
+        K_ELEMENT_MAIN,
+    )
+    if Hal.object_has_property(device_id, addr) == 0u8 {
+        return .Ok((0u16, 0u32))
+    }
+    let byte_size: u32 = 0u32
+    let st_sz: i32 = Hal.object_get_property_data_size(device_id, addr, 0u32, .None, mut byte_size)
+    if st_sz != K_AUDIO_HARDWARE_NO_ERROR {
+        return .Err(st_sz)
+    }
+    if byte_size < 4u32 {
+        return .Err(-1i32)
+    }
+    let bytes: Vec<u8> = Vec.filled(byte_size.to_u64(), 0u8)
+    let io_size: u32 = byte_size
+    let st: i32 = Hal.object_get_property_data(
+        device_id,
+        addr,
+        0u32,
+        .None,
+        mut io_size,
+        mut bytes[0..bytes.len()],
+    )
+    if st != K_AUDIO_HARDWARE_NO_ERROR {
+        return .Err(st)
+    }
+    if io_size < 4u32 {
+        return .Err(-1i32)
+    }
+    let num_bufs: u32 = read_le_u32(bytes.view_of(), 0u64)
+    if num_bufs > 0u32 {
+        let required_bytes: u64 = ABL_BUFFERS_OFFSET + num_bufs.to_u64() * AUDIO_BUFFER_SIZE
+        if io_size.to_u64() < required_bytes {
+            return .Err(-1i32)
+        }
+    }
+    let total_ch: u32 = 0u32
+    for i in 0..num_bufs.to_u64() {
+        let off: u64 = ABL_BUFFERS_OFFSET + i * AUDIO_BUFFER_SIZE
+        total_ch = total_ch.saturating_add(read_le_u32(bytes.view_of(), off))
+    }
+    let clamped: u16 = if total_ch > bleed.core.MAX_CHANNELS.to_u32() {
+        bleed.core.MAX_CHANNELS
+    } else {
+        total_ch.to_u16()
+    }
+    .Ok((clamped, num_bufs))
+}
+
+priv fn read_channel_infos(
+    device_id: u32,
+    dir: ChannelDirection,
+    count: u16,
+) -> Vec<ChannelInfo> needs { Hal } {
+    let scope: u32 = match dir {
+        .Input => K_SCOPE_INPUT,
+        .Output => K_SCOPE_OUTPUT,
+    }
+    let out: Vec<ChannelInfo> = Vec.with_capacity(count.to_u64())
+    for i in 0..count {
+        // Core Audio channel elements are 1-based (`0` is Main).
+        let elem: u32 = i.to_u32() + 1u32
+        let addr: AudioObjectPropertyAddress = prop_addr(K_PROP_ELEMENT_NAME, scope, elem)
+        let hw_name: Option<str> = get_cf_string_property(device_id, addr)
+        let info: ChannelInfo = match hw_name {
+            .Some(name) => {
+                if name.len() > 0u64 {
+                    ChannelInfo { index: i, name: move name, has_hardware_name: true }
+                } else {
+                    ChannelInfo {
+                        index: i,
+                        name: fallback_channel_name(dir, i),
+                        has_hardware_name: false,
+                    }
+                }
+            },
+            .None => ChannelInfo {
+                index: i,
+                name: fallback_channel_name(dir, i),
+                has_hardware_name: false,
+            },
+        }
+        out.push(move info)
+    }
+    out
+}
+
+priv fn inspect_device(device_id: u32) -> Option<AudioDevice> needs { Hal } {
+    let uid_str: str = match get_cf_string_property(
+        device_id,
+        prop_addr(K_PROP_DEVICE_UID, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+    ) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let uid: DeviceUid = if uid_str.len() == 0u64 {
+        return .None
+    } else {
+        DeviceUid { raw: move uid_str }
+    }
+    let name: str = match get_cf_string_property(
+        device_id,
+        prop_addr(K_PROP_OBJECT_NAME, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+    ) {
+        .Some(s) => if s.len() > 0u64 { s } else { uid.as_str().to_owned() },
+        .None => uid.as_str().to_owned(),
+    }
+    let transport_raw: u32 = get_u32_property(
+        device_id,
+        prop_addr(K_PROP_TRANSPORT_TYPE, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+    ).unwrap_or(0u32)
+    let sample_rate: f64 = get_f64_property(
+        device_id,
+        prop_addr(K_PROP_NOMINAL_SAMPLE_RATE, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+    ).unwrap_or(48000.0f64)
+    let buf_frames: u32 = match get_u32_property(
+        device_id,
+        prop_addr(K_PROP_BUFFER_FRAME_SIZE, K_SCOPE_OUTPUT, K_ELEMENT_MAIN),
+    ) {
+        .Some(v) => v,
+        .None => get_u32_property(
+            device_id,
+            prop_addr(K_PROP_BUFFER_FRAME_SIZE, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+        ).unwrap_or(128u32),
+    }
+    let (in_count, _): (u16, u32) = match get_stream_configuration_counts_checked(device_id, K_SCOPE_INPUT) {
+        .Ok(pair) => pair,
+        .Err(_) => (0u16, 0u32),
+    }
+    let (out_count, _): (u16, u32) = match get_stream_configuration_counts_checked(device_id, K_SCOPE_OUTPUT) {
+        .Ok(pair) => pair,
+        .Err(_) => (0u16, 0u32),
+    }
+    .Some(AudioDevice {
+        uid: move uid,
+        name: move name,
+        transport: transport_kind_from_fourcc(transport_raw),
+        nominal_sample_rate: sample_rate,
+        sample_rate_ranges: get_sample_rate_ranges(device_id),
+        buffer_frames: buf_frames,
+        buffer_frame_range: get_buffer_frame_range(device_id),
+        input_channels: read_channel_infos(device_id, .Input, in_count),
+        output_channels: read_channel_infos(device_id, .Output, out_count),
+    })
+}
+
+priv fn make_nsstring(text: str) -> ObjcRef needs { Objc } fails { Error } {
+    provide { std.mem.Arena } {
+        let cstr: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(text)?
+        } catch {
+            std.Malformed => fail .InvalidStreamConfig { detail: "string contains NUL byte" },
+        }
+        match Objc.nsstring_utf8(Objc.nsstring_cls(), cstr) {
+            .Some(s) => s,
+            .None => fail .ObjcUnavailable { symbol: "NSString.stringWithUTF8String:" },
+        }
+    }
+}
+
+priv fn resolve_device_id_by_uid(uid: DeviceUid) -> u32 needs { Hal, Objc } fails { Error } {
+    let uid_ns: ObjcRef = make_nsstring(uid.as_str().to_owned())?
+    let qual: u64 = uid_ns.raw
+    let dev_id: u32 = K_AUDIO_OBJECT_UNKNOWN
+    let io_size: u32 = 4u32
+    let st: i32 = Hal.object_get_property_data_with_u64_qual_u32(
+        K_AUDIO_OBJECT_SYSTEM_OBJECT,
+        prop_addr(K_PROP_TRANSLATE_UID_TO_DEVICE, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+        8u32,
+        mut qual,
+        mut io_size,
+        mut dev_id,
+    )
+    if st == K_AUDIO_HARDWARE_NO_ERROR && dev_id != K_AUDIO_OBJECT_UNKNOWN {
+        return dev_id
+    }
+    fail .DeviceNotFound { uid: uid.as_str().to_owned() }
+}
+
+priv fn translate_pid_to_process_object(pid: i32) -> Option<u32> needs { Hal } {
+    let qual: i32 = pid
+    let proc_id: u32 = K_AUDIO_OBJECT_UNKNOWN
+    let io_size: u32 = 4u32
+    let st: i32 = Hal.object_get_property_data_with_i32_qual_u32(
+        K_AUDIO_OBJECT_SYSTEM_OBJECT,
+        prop_addr(K_PROP_TRANSLATE_PID_TO_PROCESS, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+        4u32,
+        mut qual,
+        mut io_size,
+        mut proc_id,
+    )
+    if st == K_AUDIO_HARDWARE_NO_ERROR && proc_id != K_AUDIO_OBJECT_UNKNOWN {
+        .Some(proc_id)
+    } else {
+        .None
+    }
+}
+
+priv fn build_process_number_array(pids: [i32]) -> (ObjcRef, u64) needs { Hal, Objc } fails { Error } {
+    let arr: ObjcRef = match Objc.nsarray_with_cap(Objc.nsarray_cls(), pids.len()) {
+        .Some(a) => a,
+        .None => fail .ObjcUnavailable { symbol: "NSMutableArray.arrayWithCapacity:" },
+    }
+    let resolved: u64 = 0u64
+    for i in 0..pids.len() {
+        if translate_pid_to_process_object(pids[i]) is .Some(obj_id) {
+            let num: ObjcRef = match Objc.nsnumber_u32(Objc.nsnumber_cls(), obj_id) {
+                .Some(n) => n,
+                .None => fail .ObjcUnavailable { symbol: "NSNumber.numberWithUnsignedInt:" },
+            }
+            Objc.nsarray_add(arr, num)
+            resolved += 1u64
+        }
+    }
+    (arr, resolved)
+}
+
+priv fn build_tap_description(
+    plan: ResolvedRoutePlan,
+    mute_behavior: TapMuteBehavior,
+    tap_format: TapFormat,
+) -> ObjcOwned needs { Hal, Objc } fails { Error } {
+    let raw_alloc: ObjcOwned = match Objc.alloc_obj(Objc.catap_cls()) {
+        .Some(o) => o,
+        .None => fail .ObjcUnavailable { symbol: "CATapDescription.alloc" },
+    }
+    let tap_desc: ObjcOwned = match plan.tap_strategy {
+        .GlobalSystem { excluded_pid } => {
+            // Exclude Bleed's own Core Audio process object so global taps never create a
+            // feedback loop or mute Bleed's own output.
+            let excluded_pids: [i32; 1] = [excluded_pid]
+            let (exclude_arr, resolved_count): (ObjcRef, u64) = try {
+                build_process_number_array(excluded_pids)?
+            } catch {
+                err => {
+                    release_objc(move raw_alloc)
+                    fail err
+                },
+            }
+            if resolved_count == 0u64 {
+                release_objc(move raw_alloc)
+                fail .ProcessNotFound { target: "self pid:${excluded_pid}" }
+            }
+            let alloc_ref: ObjcRef = unwrap_objc_raw(move raw_alloc)
+            let init_res: Option<ObjcOwned> = match tap_format {
+                .Stereo => Objc.init_stereo_global(alloc_ref, exclude_arr),
+                .Mono => Objc.init_mono_global(alloc_ref, exclude_arr),
+            }
+            match init_res {
+                .Some(o) => o,
+                .None => fail .ObjcUnavailable { symbol: "CATapDescription.initGlobalTap" },
+            }
+        },
+        .ProcessDiscovery { pids } => {
+            let (proc_arr, resolved_count): (ObjcRef, u64) = try {
+                build_process_number_array(pids.view_of())?
+            } catch {
+                err => {
+                    release_objc(move raw_alloc)
+                    fail err
+                },
+            }
+            if resolved_count == 0u64 {
+                release_objc(move raw_alloc)
+                fail .ProcessNotFound { target: "no live Core Audio process objects" }
+            }
+            let alloc_ref: ObjcRef = unwrap_objc_raw(move raw_alloc)
+            let init_res: Option<ObjcOwned> = match tap_format {
+                .Stereo => Objc.init_stereo_mixdown(alloc_ref, proc_arr),
+                .Mono => Objc.init_mono_mixdown(alloc_ref, proc_arr),
+            }
+            match init_res {
+                .Some(o) => o,
+                .None => fail .ObjcUnavailable { symbol: "CATapDescription.initMixdownOfProcesses" },
+            }
+        },
+        .NativeBundleId { bundle_id, process_restore, initial_pids } => {
+            let (proc_arr, _): (ObjcRef, u64) = try {
+                build_process_number_array(initial_pids.view_of())?
+            } catch {
+                err => {
+                    release_objc(move raw_alloc)
+                    fail err
+                },
+            }
+            let alloc_ref: ObjcRef = unwrap_objc_raw(move raw_alloc)
+            let init_res: Option<ObjcOwned> = match tap_format {
+                .Stereo => Objc.init_stereo_mixdown(alloc_ref, proc_arr),
+                .Mono => Objc.init_mono_mixdown(alloc_ref, proc_arr),
+            }
+            let obj: ObjcOwned = match init_res {
+                .Some(o) => o,
+                .None => fail .ObjcUnavailable { symbol: "CATapDescription.initMixdownOfProcesses" },
+            }
+            let bid_arr: ObjcRef = try {
+                let arr: ObjcRef = match Objc.nsarray_with_cap(Objc.nsarray_cls(), 1u64) {
+                    .Some(a) => a,
+                    .None => fail .ObjcUnavailable { symbol: "NSMutableArray.arrayWithCapacity:" },
+                }
+                let bid_ns: ObjcRef = make_nsstring(bundle_id)?
+                Objc.nsarray_add(arr, bid_ns)
+                arr
+            } catch {
+                err => {
+                    release_objc(move obj)
+                    fail err
+                },
+            }
+            Objc.tap_set_bundle_ids(objc_as_ref(obj), bid_arr)
+            Objc.tap_set_process_restore(
+                objc_as_ref(obj),
+                if process_restore { 1u8 } else { 0u8 },
+            )
+            obj
+        },
+    }
+
+    let tap_ref: ObjcRef = objc_as_ref(tap_desc)
+    let name_ns: ObjcRef = try {
+        make_nsstring("Bleed Tap")?
+    } catch {
+        err => {
+            release_objc(move tap_desc)
+            fail err
+        },
+    }
+    Objc.tap_set_name(tap_ref, name_ns)
+    Objc.tap_set_private(tap_ref, 1u8)
+    Objc.tap_set_mute_behavior(tap_ref, mute_behavior.to_raw())
+    tap_desc
+}
+
+priv fn build_aggregate_description(
+    output_uid: str,
+    tap_uid: str,
+) -> ObjcRef needs { Objc } fails { Error } {
+    let dict: ObjcRef = match Objc.nsdict_with_cap(Objc.nsdict_cls(), 8u64) {
+        .Some(d) => d,
+        .None => fail .ObjcUnavailable { symbol: "NSMutableDictionary.dictionaryWithCapacity:" },
+    }
+    let uuid: ObjcRef = match Objc.nsuuid_new(Objc.nsuuid_cls()) {
+        .Some(u) => u,
+        .None => fail .ObjcUnavailable { symbol: "NSUUID.UUID" },
+    }
+    let uuid_ns: ObjcRef = match Objc.nsuuid_string(uuid) {
+        .Some(s) => s,
+        .None => fail .ObjcUnavailable { symbol: "NSUUID.UUIDString" },
+    }
+    let agg_name: ObjcRef = make_nsstring("Bleed Direct Route")?
+    let out_uid_ns: ObjcRef = make_nsstring(output_uid)?
+    let tap_uid_ns: ObjcRef = make_nsstring(tap_uid)?
+
+    let yes_num: ObjcRef = match Objc.nsnumber_bool(Objc.nsnumber_cls(), 1u8) {
+        .Some(n) => n,
+        .None => fail .ObjcUnavailable { symbol: "NSNumber.numberWithBool:" },
+    }
+    let no_num: ObjcRef = match Objc.nsnumber_bool(Objc.nsnumber_cls(), 0u8) {
+        .Some(n) => n,
+        .None => fail .ObjcUnavailable { symbol: "NSNumber.numberWithBool:" },
+    }
+
+    // Subdevice entry: { "uid": output_uid }
+    let subdev_dict: ObjcRef = match Objc.nsdict_with_cap(Objc.nsdict_cls(), 2u64) {
+        .Some(d) => d,
+        .None => fail .ObjcUnavailable { symbol: "NSMutableDictionary.dictionaryWithCapacity:" },
+    }
+    Objc.nsdict_set(subdev_dict, out_uid_ns, make_nsstring("uid")?)
+    let subdev_list: ObjcRef = match Objc.nsarray_with_cap(Objc.nsarray_cls(), 1u64) {
+        .Some(a) => a,
+        .None => fail .ObjcUnavailable { symbol: "NSMutableArray.arrayWithCapacity:" },
+    }
+    Objc.nsarray_add(subdev_list, subdev_dict)
+
+    // Sub-tap entry: { "uid": tap_uid, "drift": 1 }
+    let subtap_dict: ObjcRef = match Objc.nsdict_with_cap(Objc.nsdict_cls(), 2u64) {
+        .Some(d) => d,
+        .None => fail .ObjcUnavailable { symbol: "NSMutableDictionary.dictionaryWithCapacity:" },
+    }
+    Objc.nsdict_set(subtap_dict, tap_uid_ns, make_nsstring("uid")?)
+    Objc.nsdict_set(subtap_dict, yes_num, make_nsstring("drift")?)
+    let subtap_list: ObjcRef = match Objc.nsarray_with_cap(Objc.nsarray_cls(), 1u64) {
+        .Some(a) => a,
+        .None => fail .ObjcUnavailable { symbol: "NSMutableArray.arrayWithCapacity:" },
+    }
+    Objc.nsarray_add(subtap_list, subtap_dict)
+
+    Objc.nsdict_set(dict, uuid_ns, make_nsstring("uid")?)
+    Objc.nsdict_set(dict, agg_name, make_nsstring("name")?)
+    Objc.nsdict_set(dict, yes_num, make_nsstring("private")?)
+    Objc.nsdict_set(dict, no_num, make_nsstring("stacked")?)
+    Objc.nsdict_set(dict, out_uid_ns, make_nsstring("master")?)
+    Objc.nsdict_set(dict, subdev_list, make_nsstring("subdevices")?)
+    Objc.nsdict_set(dict, subtap_list, make_nsstring("taps")?)
+    // Keep `tapautostart` off (`0`) so `AudioDeviceStart` returns immediately even when a
+    // bundle-ID target has not started playing yet, avoiding blocking `open_route`.
+    Objc.nsdict_set(dict, no_num, make_nsstring("tapautostart")?)
+    dict
+}
+
+/// Disables unused physical input streams on a duplex aggregate device via
+/// `kAudioDevicePropertyIOProcStreamUsage` so only the Process Tap input stream(s) run.
+priv fn disable_physical_input_streams(
+    agg_id: u32,
+    io_proc_id: u64,
+    phys_in_streams: u32,
+    agg_in_streams: u32,
+) needs { Hal } fails { Error } {
+    if phys_in_streams == 0u32 || agg_in_streams <= phys_in_streams {
+        return
+    }
+    // AudioHardwareIOProcStreamUsage: mIOProc @ 0 (8 B), mNumberStreams @ 8 (4 B), mStreamIsOn[N] @ 12 (4*N B)
+    let total_bytes: u64 = 12u64 + agg_in_streams.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.filled(total_bytes, 0u8)
+    write_le_u64_bytes(mut buf[0..total_bytes], 0u64, io_proc_id)
+    write_le_u32_bytes(mut buf[0..total_bytes], 8u64, agg_in_streams)
+    for s in 0..agg_in_streams {
+        let on: u32 = if s >= phys_in_streams { 1u32 } else { 0u32 }
+        write_le_u32_bytes(mut buf[0..total_bytes], 12u64 + s.to_u64() * 4u64, on)
+    }
+    let st: i32 = Hal.object_set_property_data_bytes(
+        agg_id,
+        prop_addr(K_PROP_IO_PROC_STREAM_USAGE, K_SCOPE_INPUT, K_ELEMENT_MAIN),
+        0u32,
+        .None,
+        total_bytes.to_u32(),
+        buf.view_of(),
+    )
+    if st != K_AUDIO_HARDWARE_NO_ERROR {
+        fail .CoreAudio { operation: "kAudioDevicePropertyIOProcStreamUsage", os_status: st }
+    }
+}
+
+priv fn verify_aggregate_stream_formats(agg_id: u32, tap_stream_offset: u32) needs { Hal } fails { Error } {
+    let out_streams: Vec<u32> = get_u32_list_property(
+        agg_id,
+        prop_addr(K_PROP_STREAMS, K_SCOPE_OUTPUT, K_ELEMENT_MAIN),
+    )?
+    if out_streams.len() == 0u64 {
+        fail .UnsupportedStreamFormat { detail: "aggregate device has no output streams" }
+    }
+    for i in 0..out_streams.len() {
+        let asbd: AudioStreamBasicDescriptionRaw = get_asbd_property(
+            out_streams[i],
+            prop_addr(K_PROP_STREAM_VIRTUAL_FORMAT, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+        )?
+        verify_float32_lpcm(asbd, "output stream")?
+    }
+
+    let in_streams: Vec<u32> = get_u32_list_property(
+        agg_id,
+        prop_addr(K_PROP_STREAMS, K_SCOPE_INPUT, K_ELEMENT_MAIN),
+    )?
+    if in_streams.len() <= tap_stream_offset.to_u64() {
+        fail .UnsupportedStreamFormat { detail: "aggregate device missing tap input stream" }
+    }
+    for i in tap_stream_offset.to_u64()..in_streams.len() {
+        let asbd: AudioStreamBasicDescriptionRaw = get_asbd_property(
+            in_streams[i],
+            prop_addr(K_PROP_STREAM_VIRTUAL_FORMAT, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+        )?
+        verify_float32_lpcm(asbd, "aggregate tap input stream")?
+    }
+}
+
+/// Real-time helper: reads up to `chunk_frames` starting at `frame_offset` from `in_abl`
+/// (starting at `tap_buffer_offset`) into `bridge.in_scratch` as interleaved `f32`.
+priv fn copy_input_abl_to_scratch(
+    in_abl: std.ffi.Ptr<u8>,
+    tap_buffer_offset: u32,
+    frame_offset: u32,
+    chunk_frames: u32,
+    tap_channels: u16,
+    mut scratch: [f32],
+) -> u32 needs { std.Unsafe } {
+    let num_bufs: u32 = std.ffi.Ptr.from_raw<u32>(in_abl.raw()).read()
+    if tap_buffer_offset >= num_bufs || chunk_frames == 0u32 {
+        return 0u32
+    }
+    let tap_ch: u64 = tap_channels.to_u64()
+    let rem_bufs: u32 = num_bufs - tap_buffer_offset
+    let first_off: u64 = ABL_BUFFERS_OFFSET + tap_buffer_offset.to_u64() * AUDIO_BUFFER_SIZE
+    let first_ch: u32 = std.ffi.Ptr.from_raw<u32>(in_abl.raw() + first_off).read()
+    let first_bytes: u32 = std.ffi.Ptr.from_raw<u32>(in_abl.raw() + first_off + AUDIO_BUFFER_DATA_BYTES_OFFSET).read()
+    let first_data: u64 = std.ffi.Ptr.from_raw<u64>(in_abl.raw() + first_off + AUDIO_BUFFER_DATA_PTR_OFFSET).read()
+
+    if first_ch == 0u32 {
+        return 0u32
+    }
+
+    // Case 1: Interleaved tap buffer (single buffer carrying all tap channels).
+    if first_ch >= tap_channels.to_u32() || rem_bufs == 1u32 {
+        let total_frames: u32 = first_bytes / (first_ch * 4u32)
+        if frame_offset >= total_frames || first_data == 0u64 {
+            // A null `mData` indicates a disabled/absent stream buffer — do not synthesize zeros
+            // or count it as silent tap input toward permission diagnosis.
+            return 0u32
+        }
+        let avail: u32 = total_frames - frame_offset
+        let take: u32 = if chunk_frames < avail { chunk_frames } else { avail }
+        let samples_ptr: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw<f32>(first_data)
+        let src_ch: u64 = first_ch.to_u64()
+        for f in 0..take.to_u64() {
+            let src_base: u64 = (frame_offset.to_u64() + f) * src_ch
+            let dst_base: u64 = f * tap_ch
+            for c in 0..tap_ch {
+                let sc: u64 = if c < src_ch { c } else { 0u64 }
+                scratch[dst_base + c] = samples_ptr.read_at(src_base + sc)
+            }
+        }
+        return take
+    }
+
+    // Case 2: Non-interleaved planar tap buffers (`tap_channels` mono buffers).
+    let total_frames: u32 = first_bytes / 4u32
+    if frame_offset >= total_frames {
+        return 0u32
+    }
+    let avail: u32 = total_frames - frame_offset
+    let take: u32 = if chunk_frames < avail { chunk_frames } else { avail }
+    bleed.core.clear_samples(mut scratch[0..(take.to_u64() * tap_ch)])
+    let planes: u64 = if rem_bufs.to_u64() < tap_ch { rem_bufs.to_u64() } else { tap_ch }
+    let any_data: bool = false
+    for p in 0..planes {
+        let boff: u64 = ABL_BUFFERS_OFFSET + (tap_buffer_offset.to_u64() + p) * AUDIO_BUFFER_SIZE
+        let bbytes: u32 = std.ffi.Ptr.from_raw<u32>(in_abl.raw() + boff + AUDIO_BUFFER_DATA_BYTES_OFFSET).read()
+        let bdata: u64 = std.ffi.Ptr.from_raw<u64>(in_abl.raw() + boff + AUDIO_BUFFER_DATA_PTR_OFFSET).read()
+        if bdata != 0u64 {
+            let plane_frames: u32 = bbytes / 4u32
+            let pf_take: u32 = if frame_offset < plane_frames {
+                let p_avail: u32 = plane_frames - frame_offset
+                if take < p_avail { take } else { p_avail }
+            } else {
+                0u32
+            }
+            if pf_take > 0u32 {
+                any_data = true
+            }
+            let ptr: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw<f32>(bdata)
+            for f in 0..pf_take.to_u64() {
+                scratch[f * tap_ch + p] = ptr.read_at(frame_offset.to_u64() + f)
+            }
+        }
+    }
+    if any_data { take } else { 0u32 }
+}
+
+/// Real-time helper: counts output frames in the first valid output buffer of `out_abl`.
+priv fn count_output_abl_frames(out_abl: std.ffi.MutPtr<u8>) -> u32 needs { std.Unsafe } {
+    let num_bufs: u32 = std.ffi.Ptr.from_raw<u32>(out_abl.raw()).read()
+    for b in 0..num_bufs.to_u64() {
+        let off: u64 = ABL_BUFFERS_OFFSET + b * AUDIO_BUFFER_SIZE
+        let ch: u32 = std.ffi.Ptr.from_raw<u32>(out_abl.raw() + off).read()
+        let bytes: u32 = std.ffi.Ptr.from_raw<u32>(out_abl.raw() + off + AUDIO_BUFFER_DATA_BYTES_OFFSET).read()
+        if ch > 0u32 && bytes >= ch * 4u32 {
+            return bytes / (ch * 4u32)
+        }
+    }
+    0u32
+}
+
+/// Real-time helper: scatters `chunk_frames` of interleaved `scratch` (`output_channels` wide)
+/// into `out_abl` starting at `frame_offset`, handling single-buffer interleaved and multi-buffer
+/// planar/multi-stream layouts while zeroing any channel beyond `output_channels`.
+priv fn copy_scratch_to_output_abl(
+    scratch: [f32],
+    output_channels: u16,
+    frame_offset: u32,
+    chunk_frames: u32,
+    out_abl: std.ffi.MutPtr<u8>,
+) needs { std.Unsafe } {
+    let num_bufs: u32 = std.ffi.Ptr.from_raw<u32>(out_abl.raw()).read()
+    let out_ch: u64 = output_channels.to_u64()
+    let ch_cursor: u64 = 0u64
+    for b in 0..num_bufs.to_u64() {
+        let off: u64 = ABL_BUFFERS_OFFSET + b * AUDIO_BUFFER_SIZE
+        let bch: u32 = std.ffi.Ptr.from_raw<u32>(out_abl.raw() + off).read()
+        let bbytes: u32 = std.ffi.Ptr.from_raw<u32>(out_abl.raw() + off + AUDIO_BUFFER_DATA_BYTES_OFFSET).read()
+        let bdata: u64 = std.ffi.Ptr.from_raw<u64>(out_abl.raw() + off + AUDIO_BUFFER_DATA_PTR_OFFSET).read()
+        if bch > 0u32 && bdata != 0u64 {
+            let bch_u64: u64 = bch.to_u64()
+            let buf_frames: u32 = bbytes / (bch * 4u32)
+            let take: u32 = if frame_offset < buf_frames {
+                let avail: u32 = buf_frames - frame_offset
+                if chunk_frames < avail { chunk_frames } else { avail }
+            } else {
+                0u32
+            }
+            let dst_ptr: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw<f32>(bdata)
+            for f in 0..take.to_u64() {
+                let dst_base: u64 = (frame_offset.to_u64() + f) * bch_u64
+                let src_base: u64 = f * out_ch
+                for c in 0..bch_u64 {
+                    let global_ch: u64 = ch_cursor + c
+                    let val: f32 = if global_ch < out_ch {
+                        scratch[src_base + global_ch]
+                    } else {
+                        0.0f32
+                    }
+                    dst_ptr.write_at(dst_base + c, val)
+                }
+            }
+        }
+        ch_cursor += bch.to_u64()
+    }
+}
+
+/// Real-time helper: zeroes all output samples in `out_abl` (used if client data is unavailable).
+priv fn zero_output_abl(out_abl: std.ffi.MutPtr<u8>) needs { std.Unsafe } {
+    let num_bufs: u32 = std.ffi.Ptr.from_raw<u32>(out_abl.raw()).read()
+    for b in 0..num_bufs.to_u64() {
+        let off: u64 = ABL_BUFFERS_OFFSET + b * AUDIO_BUFFER_SIZE
+        let bbytes: u32 = std.ffi.Ptr.from_raw<u32>(out_abl.raw() + off + AUDIO_BUFFER_DATA_BYTES_OFFSET).read()
+        let bdata: u64 = std.ffi.Ptr.from_raw<u64>(out_abl.raw() + off + AUDIO_BUFFER_DATA_PTR_OFFSET).read()
+        if bdata != 0u64 {
+            let count: u64 = (bbytes / 4u32).to_u64()
+            let dst_ptr: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw<f32>(bdata)
+            for i in 0..count {
+                dst_ptr.write_at(i, 0.0f32)
+            }
+        }
+    }
+}
+
+/// Plain Blood core of `bleed_coreaudio_io_proc` so `@budget(max_heap_allocs: 0)` tests can
+/// exercise the exact AudioBufferList path directly without bypassing C-ABI wiring rules.
+priv fn run_io_proc_inner(
+    in_input_data: Option<std.ffi.Ptr<u8>>,
+    out_output_data: Option<std.ffi.MutPtr<u8>>,
+    in_client_data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 needs { std.Unsafe } {
+    let .Some(out_abl) = out_output_data else {
+        return K_AUDIO_HARDWARE_NO_ERROR
+    }
+    let .Some(client_ptr) = in_client_data else {
+        zero_output_abl(out_abl)
+        return K_AUDIO_HARDWARE_NO_ERROR
+    }
+    let box_id: u64 = client_ptr.raw()
+    if box_id == 0u64 {
+        zero_output_abl(out_abl)
+        return K_AUDIO_HARDWARE_NO_ERROR
+    }
+    let ran: Option<()> = std.hot.try_with_box_mut<RtBridge, ()>(box_id, { mut bridge =>
+        let total_out_frames: u32 = count_output_abl_frames(out_abl)
+        if total_out_frames == 0u32 {
+            return
+        }
+        sync_rt_controls(mut bridge)
+        let max_chunk: u32 = bridge.max_quantum_frames
+        let tap_ch: u16 = bridge.tap_channels
+        let out_ch: u16 = bridge.output_channels
+        let buf_off: u32 = bridge.tap_input_buffer_offset
+        let cb_peak: f32 = 0.0f32
+        let cb_in: u64 = 0u64
+        let cb_out: u64 = 0u64
+        let cb_overrun: u64 = 0u64
+        let cb_underrun: u64 = 0u64
+        let cb_flushed: u64 = 0u64
+        let cb_state: bleed.core.StreamState = bridge.controller.state()
+        let cb_epoch: u32 = bridge.ring.epoch()
+        let done: u32 = 0u32
+        while done < total_out_frames {
+            let rem: u32 = total_out_frames - done
+            let chunk: u32 = if rem < max_chunk { rem } else { max_chunk }
+            let got_in: u32 = match in_input_data {
+                .Some(in_abl) => copy_input_abl_to_scratch(
+                    in_abl,
+                    buf_off,
+                    done,
+                    chunk,
+                    tap_ch,
+                    mut bridge.in_scratch[0..bridge.in_scratch.len()],
+                ),
+                .None => 0u32,
+            }
+            let st: ChunkStats = process_scratch_chunk(mut bridge, got_in, chunk)
+            if st.peak > cb_peak {
+                cb_peak = st.peak
+            }
+            cb_in += st.in_frames
+            cb_out += st.out_frames
+            cb_overrun += st.overrun
+            cb_underrun += st.underrun
+            cb_flushed += st.flushed
+            cb_state = st.state
+            cb_epoch = st.epoch
+            copy_scratch_to_output_abl(
+                bridge.out_scratch.view_of(),
+                out_ch,
+                done,
+                chunk,
+                out_abl,
+            )
+            done += chunk
+        }
+        publish_rt_telemetry(
+            bridge.telemetry,
+            cb_peak,
+            cb_in,
+            cb_out,
+            cb_overrun,
+            cb_underrun,
+            cb_flushed,
+            cb_state,
+            cb_epoch,
+            bridge.last_stopping && !cb_state.is_audible(),
+        )
+    })
+    if ran is .None {
+        zero_output_abl(out_abl)
+    }
+    K_AUDIO_HARDWARE_NO_ERROR
+}
+
+/// Core Audio `AudioDeviceIOProc` entry point invoked on Apple's real-time audio thread.
+///
+/// Strictly real-time safe: zero steady-state heap allocations, zero locks/mutexes, zero blocking
+/// syscalls, zero logging, and zero Objective-C calls.
+@c_fn("bleed_coreaudio_io_proc")
+pub fn bleed_coreaudio_io_proc(
+    _in_device: u32,
+    _in_now: Option<std.ffi.Ptr<u8>>,
+    in_input_data: Option<std.ffi.Ptr<u8>>,
+    _in_input_time: Option<std.ffi.Ptr<u8>>,
+    out_output_data: Option<std.ffi.MutPtr<u8>>,
+    _in_output_time: Option<std.ffi.Ptr<u8>>,
+    in_client_data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    provide { std.Unsafe } {
+        run_io_proc_inner(in_input_data, out_output_data, in_client_data)
+    }
+}
+
+/// Live macOS Core Audio + Objective-C (`CATapDescription`) implementation of `AudioSystem`.
+pub layer AudioSystem.Live: AudioSystem needs { Hal, Objc } {
+    fn list_devices() -> Vec<AudioDevice> fails { Error } {
+        with_autorelease_pool() {
+            let ids: Vec<u32> = get_u32_list_property(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                prop_addr(K_PROP_DEVICES, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+            )?
+            let out: Vec<AudioDevice> = Vec.with_capacity(ids.len())
+            for i in 0..ids.len() {
+                if inspect_device(ids[i]) is .Some(dev) {
+                    out.push(move dev)
+                }
+            }
+            out
+        }?
+    }
+
+    fn default_output_uid() -> Option<DeviceUid> fails { Error } {
+        with_autorelease_pool() {
+            let .Some(dev_id) = get_u32_property(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                prop_addr(K_PROP_DEFAULT_OUTPUT_DEVICE, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+            ) else {
+                return .None
+            }
+            if dev_id == K_AUDIO_OBJECT_UNKNOWN {
+                return .None
+            }
+            let .Some(uid_str) = get_cf_string_property(
+                dev_id,
+                prop_addr(K_PROP_DEVICE_UID, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+            ) else {
+                return .None
+            }
+            if uid_str.len() == 0u64 {
+                return .None
+            }
+            .Some(DeviceUid.new(move uid_str)?)
+        }?
+    }
+
+    fn default_input_uid() -> Option<DeviceUid> fails { Error } {
+        with_autorelease_pool() {
+            let .Some(dev_id) = get_u32_property(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                prop_addr(K_PROP_DEFAULT_INPUT_DEVICE, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+            ) else {
+                return .None
+            }
+            if dev_id == K_AUDIO_OBJECT_UNKNOWN {
+                return .None
+            }
+            let .Some(uid_str) = get_cf_string_property(
+                dev_id,
+                prop_addr(K_PROP_DEVICE_UID, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+            ) else {
+                return .None
+            }
+            if uid_str.len() == 0u64 {
+                return .None
+            }
+            .Some(DeviceUid.new(move uid_str)?)
+        }?
+    }
+
+    fn list_processes() -> Vec<AudioProcess> fails { Error } {
+        with_autorelease_pool() {
+            let ids: Vec<u32> = get_u32_list_property(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                prop_addr(K_PROP_PROCESS_OBJECT_LIST, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+            )?
+            let out: Vec<AudioProcess> = Vec.with_capacity(ids.len())
+            for i in 0..ids.len() {
+                let obj_id: u32 = ids[i]
+                let .Some(pid) = get_i32_property(
+                    obj_id,
+                    prop_addr(K_PROP_PROCESS_PID, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+                ) else {
+                    continue
+                }
+                let bundle_id: Option<str> = match get_cf_string_property(
+                    obj_id,
+                    prop_addr(K_PROP_PROCESS_BUNDLE_ID, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+                ) {
+                    .Some(s) => if s.len() > 0u64 { .Some(move s) } else { .None },
+                    .None => .None,
+                }
+                let running_out: bool = get_u32_property(
+                    obj_id,
+                    prop_addr(K_PROP_PROCESS_IS_RUNNING_OUTPUT, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+                ).unwrap_or(0u32) != 0u32
+                let running_in: bool = get_u32_property(
+                    obj_id,
+                    prop_addr(K_PROP_PROCESS_IS_RUNNING_INPUT, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+                ).unwrap_or(0u32) != 0u32
+                out.push(AudioProcess {
+                    pid,
+                    bundle_id: move bundle_id,
+                    is_running_output: running_out,
+                    is_running_input: running_in,
+                })
+            }
+            out
+        }?
+    }
+
+    fn current_pid() -> i32 {
+        Hal.get_pid()
+    }
+
+    fn current_bundle_id() -> Option<str> {
+        let tok: PoolToken = match Objc.pool_push() {
+            .Some(t) => t,
+            .None => PoolToken { raw: 0u64 },
+        }
+        defer {
+            let valid: bool = tok.raw != 0u64
+            if valid {
+                Objc.pool_pop(tok)
+            }
+            let PoolToken { raw } = tok
+            let _ = raw
+        }
+        let .Some(bundle) = Objc.nsbundle_main(Objc.nsbundle_cls()) else {
+            return .None
+        }
+        let .Some(bid_ns) = Objc.nsbundle_identifier(bundle) else {
+            return .None
+        }
+        match cf_string_to_str(bid_ns.raw) {
+            .Some(s) => if s.len() > 0u64 { .Some(move s) } else { .None },
+            .None => .None,
+        }
+    }
+
+    fn supports_bundle_id_tap() -> bool {
+        let cls: ObjcClass = Objc.catap_cls()
+        let sel_bundle: ObjcSel = Objc.sel_register(c"setBundleIDs:")
+        let sel_restore: ObjcSel = Objc.sel_register(c"setProcessRestoreEnabled:")
+        Objc.instances_respond(cls, sel_bundle) != 0u8
+            && Objc.instances_respond(cls, sel_restore) != 0u8
+    }
+
+    fn open_route(
+        spec: DirectRouteSpec,
+        plan: ResolvedRoutePlan,
+        move bridge: RtBridge,
+    ) -> RouteToken fails { Error } {
+        let pending_bridge: Option<RtBridge> = .Some(move bridge)
+        let token_res: Result<RouteToken, Error> = try {
+            .Ok(with_autorelease_pool() {
+                let output_dev_id: u32 = resolve_device_id_by_uid(plan.output_device_uid)?
+                let (_, phys_in_bufs): (u16, u32) = match get_stream_configuration_counts_checked(
+                    output_dev_id,
+                    K_SCOPE_INPUT,
+                ) {
+                    .Ok(pair) => pair,
+                    .Err(os_status) => fail .CoreAudio {
+                        operation: "kAudioDevicePropertyStreamConfiguration(physical)",
+                        os_status,
+                    },
+                }
+
+                let tap_desc: ObjcOwned = build_tap_description(
+                    plan,
+                    spec.mute_behavior,
+                    spec.tap_format,
+                )?
+                let tap_id: u32 = K_AUDIO_OBJECT_UNKNOWN
+                let tap_st: i32 = Hal.create_process_tap(
+                    objc_as_ref(tap_desc),
+                    mut tap_id,
+                )
+                release_objc(move tap_desc)
+                if tap_st != K_AUDIO_HARDWARE_NO_ERROR || tap_id == K_AUDIO_OBJECT_UNKNOWN {
+                    fail .CoreAudio { operation: "AudioHardwareCreateProcessTap", os_status: tap_st }
+                }
+
+                // Validate tap stream format is 32-bit float Linear PCM before starting IO.
+                let tap_fmt_res: Result<(), Error> = try {
+                    let tap_asbd: AudioStreamBasicDescriptionRaw = get_asbd_property(
+                        tap_id,
+                        prop_addr(K_PROP_TAP_FORMAT, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+                    )?
+                    verify_float32_lpcm(tap_asbd, "process tap")?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                if tap_fmt_res is .Err(err) {
+                    let _ = Hal.destroy_process_tap(tap_id)
+                    fail err
+                }
+
+                let tap_uid: str = match get_cf_string_property(
+                    tap_id,
+                    prop_addr(K_PROP_TAP_UID, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+                ) {
+                    .Some(s) => s,
+                    .None => {
+                        let _ = Hal.destroy_process_tap(tap_id)
+                        fail .CoreAudio { operation: "kAudioTapPropertyUID", os_status: -1i32 }
+                    },
+                }
+
+                let agg_desc: ObjcRef = try {
+                    build_aggregate_description(
+                        plan.output_device_uid.as_str().to_owned(),
+                        tap_uid,
+                    )?
+                } catch {
+                    err => {
+                        let _ = Hal.destroy_process_tap(tap_id)
+                        fail err
+                    },
+                }
+
+                let agg_id: u32 = K_AUDIO_OBJECT_UNKNOWN
+                let agg_st: i32 = Hal.create_aggregate_device(agg_desc, mut agg_id)
+                if agg_st != K_AUDIO_HARDWARE_NO_ERROR || agg_id == K_AUDIO_OBJECT_UNKNOWN {
+                    let _ = Hal.destroy_process_tap(tap_id)
+                    fail .CoreAudio {
+                        operation: "AudioHardwareCreateAggregateDevice",
+                        os_status: agg_st,
+                    }
+                }
+
+                // Fail closed unless the aggregate device exposes the tap input buffer(s) past
+                // any physical inputs of a duplex output device (never route physical inputs!).
+                let (_, agg_in_bufs): (u16, u32) = match get_stream_configuration_counts_checked(
+                    agg_id,
+                    K_SCOPE_INPUT,
+                ) {
+                    .Ok(pair) => pair,
+                    .Err(os_status) => {
+                        let _ = Hal.destroy_aggregate_device(agg_id)
+                        let _ = Hal.destroy_process_tap(tap_id)
+                        fail .CoreAudio {
+                            operation: "kAudioDevicePropertyStreamConfiguration(aggregate)",
+                            os_status,
+                        }
+                    },
+                }
+                if agg_in_bufs <= phys_in_bufs {
+                    let _ = Hal.destroy_aggregate_device(agg_id)
+                    let _ = Hal.destroy_process_tap(tap_id)
+                    fail .CoreAudio {
+                        operation: "aggregate tap input stream missing",
+                        os_status: -1i32,
+                    }
+                }
+                let tap_buf_offset: u32 = phys_in_bufs
+
+                // Validate aggregate output and tap-input stream virtual formats are packed
+                // native-endian 32-bit float Linear PCM.
+                let fmt_res: Result<(), Error> = try {
+                    verify_aggregate_stream_formats(agg_id, tap_buf_offset)?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                if fmt_res is .Err(err) {
+                    let _ = Hal.destroy_aggregate_device(agg_id)
+                    let _ = Hal.destroy_process_tap(tap_id)
+                    fail err
+                }
+
+                // Request target buffer frame size and read back actual value granted by Core Audio.
+                let desired_buf: u32 = plan.buffer_frames
+                let _ = Hal.object_set_property_data_u32(
+                    agg_id,
+                    prop_addr(K_PROP_BUFFER_FRAME_SIZE, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+                    0u32,
+                    .None,
+                    4u32,
+                    mut desired_buf,
+                )
+                let actual_buf: u32 = match get_u32_property(
+                    agg_id,
+                    prop_addr(K_PROP_BUFFER_FRAME_SIZE, K_SCOPE_OUTPUT, K_ELEMENT_MAIN),
+                ) {
+                    .Some(v) => v,
+                    .None => get_u32_property(
+                        agg_id,
+                        prop_addr(K_PROP_BUFFER_FRAME_SIZE, K_SCOPE_GLOBAL, K_ELEMENT_MAIN),
+                    ).unwrap_or(plan.buffer_frames),
+                }
+
+                let taken_bridge: Option<RtBridge> = std.mem.replace(mut pending_bridge, .None)
+                let .Some(rt_bridge_raw) = taken_bridge else {
+                    let _ = Hal.destroy_aggregate_device(agg_id)
+                    let _ = Hal.destroy_process_tap(tap_id)
+                    fail .RtBridgeUnavailable
+                }
+                let rt_bridge: RtBridge = move rt_bridge_raw
+                rt_bridge.set_tap_input_buffer_offset(tap_buf_offset)
+
+                let box_id: u64 = match std.hot.try_box_new_shared<RtBridge>(move rt_bridge) {
+                    .Ok(id) => id,
+                    .Err(unboxed) => {
+                        unboxed.release()
+                        let _ = Hal.destroy_aggregate_device(agg_id)
+                        let _ = Hal.destroy_process_tap(tap_id)
+                        fail .RtBridgeUnavailable
+                    },
+                }
+
+                let io_proc_id: u64 = 0u64
+                let io_create_st: i32 = Hal.device_create_io_proc_id(
+                    agg_id,
+                    Hal.io_proc_symbol(),
+                    box_id,
+                    mut io_proc_id,
+                )
+                if io_create_st != K_AUDIO_HARDWARE_NO_ERROR || io_proc_id == 0u64 {
+                    if std.hot.try_box_into_inner<RtBridge>(box_id) is .Some(b) {
+                        b.release()
+                    }
+                    let _ = Hal.destroy_aggregate_device(agg_id)
+                    let _ = Hal.destroy_process_tap(tap_id)
+                    fail .CoreAudio {
+                        operation: "AudioDeviceCreateIOProcID",
+                        os_status: io_create_st,
+                    }
+                }
+
+                // Disable unused physical input streams on duplex interfaces before starting IO;
+                // fail and unwind if stream usage cannot be confirmed.
+                let usage_res: Result<(), Error> = try {
+                    disable_physical_input_streams(agg_id, io_proc_id, phys_in_bufs, agg_in_bufs)?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                if usage_res is .Err(err) {
+                    let _ = Hal.device_destroy_io_proc_id(agg_id, io_proc_id)
+                    if std.hot.try_box_into_inner<RtBridge>(box_id) is .Some(b) {
+                        b.release()
+                    }
+                    let _ = Hal.destroy_aggregate_device(agg_id)
+                    let _ = Hal.destroy_process_tap(tap_id)
+                    fail err
+                }
+
+                let start_st: i32 = Hal.device_start(agg_id, io_proc_id)
+                if start_st != K_AUDIO_HARDWARE_NO_ERROR {
+                    let _ = Hal.device_destroy_io_proc_id(agg_id, io_proc_id)
+                    if std.hot.try_box_into_inner<RtBridge>(box_id) is .Some(b) {
+                        b.release()
+                    }
+                    let _ = Hal.destroy_aggregate_device(agg_id)
+                    let _ = Hal.destroy_process_tap(tap_id)
+                    fail .CoreAudio { operation: "AudioDeviceStart", os_status: start_st }
+                }
+
+                RouteToken {
+                    kind: .Live {
+                        tap_id,
+                        aggregate_id: agg_id,
+                        io_proc_id,
+                        bridge_box_id: box_id,
+                    },
+                    actual_buffer_frames: actual_buf,
+                }
+            }?)
+        } catch {
+            err => .Err(err),
+        }
+        release_bridge_opt(move pending_bridge)
+        match token_res {
+            .Ok(tok) => tok,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn close_route(move token: RouteToken, telemetry: RouteTelemetry) fails { Error } {
+        let RouteToken { kind, actual_buffer_frames } = token
+        match move kind {
+            .Live { tap_id, aggregate_id, io_proc_id, bridge_box_id } => {
+                // Allow the RT IOProc to render the stopped micro-fade to non-audible `Idle`
+                // (`stop_drained == 1`) and let 2 quiet callbacks elapse so hardware plays out the
+                // fade buffer cleanly before `AudioDeviceStop`, bounded to 50..=400 ms.
+                let scaled_ms: u32 = actual_buffer_frames.saturating_mul(4u32) / 48u32
+                let max_polls: u32 = if scaled_ms < CLOSE_DRAIN_MIN_POLLS {
+                    CLOSE_DRAIN_MIN_POLLS
+                } else if scaled_ms > CLOSE_DRAIN_MAX_POLLS {
+                    CLOSE_DRAIN_MAX_POLLS
+                } else {
+                    scaled_ms
+                }
+                let drained_at_cb: Option<u64> = .None
+                for _ in 0..max_polls {
+                    if is_stop_drained(telemetry) {
+                        let cbs: u64 = telemetry.snapshot().callbacks
+                        match drained_at_cb {
+                            .Some(start_cb) => {
+                                if cbs >= start_cb.saturating_add(2u64) {
+                                    break
+                                }
+                            },
+                            .None => {
+                                drained_at_cb = .Some(cbs)
+                            },
+                        }
+                    }
+                    let _ = Hal.sleep_usec(CLOSE_DRAIN_POLL_USEC)
+                }
+
+                let first_err: Option<Error> = .None
+                let io_stopped_cleanly: bool = true
+                if aggregate_id != K_AUDIO_OBJECT_UNKNOWN && io_proc_id != 0u64 {
+                    let stop_st: i32 = Hal.device_stop(aggregate_id, io_proc_id)
+                    if stop_st != K_AUDIO_HARDWARE_NO_ERROR {
+                        io_stopped_cleanly = false
+                        if first_err is .None {
+                            first_err = .Some(.CoreAudio { operation: "AudioDeviceStop", os_status: stop_st })
+                        }
+                    }
+                    let destroy_io_st: i32 = Hal.device_destroy_io_proc_id(aggregate_id, io_proc_id)
+                    if destroy_io_st != K_AUDIO_HARDWARE_NO_ERROR {
+                        io_stopped_cleanly = false
+                        if first_err is .None {
+                            first_err = .Some(.CoreAudio {
+                                operation: "AudioDeviceDestroyIOProcID",
+                                os_status: destroy_io_st,
+                            })
+                        }
+                    }
+                }
+                if bridge_box_id != 0u64 && io_stopped_cleanly {
+                    if std.hot.try_box_into_inner<RtBridge>(bridge_box_id) is .Some(b) {
+                        b.release()
+                    }
+                }
+                if aggregate_id != K_AUDIO_OBJECT_UNKNOWN {
+                    let agg_st: i32 = Hal.destroy_aggregate_device(aggregate_id)
+                    if agg_st != K_AUDIO_HARDWARE_NO_ERROR && first_err is .None {
+                        first_err = .Some(.CoreAudio {
+                            operation: "AudioHardwareDestroyAggregateDevice",
+                            os_status: agg_st,
+                        })
+                    }
+                }
+                if tap_id != K_AUDIO_OBJECT_UNKNOWN {
+                    let tap_st: i32 = Hal.destroy_process_tap(tap_id)
+                    if tap_st != K_AUDIO_HARDWARE_NO_ERROR && first_err is .None {
+                        first_err = .Some(.CoreAudio {
+                            operation: "AudioHardwareDestroyProcessTap",
+                            os_status: tap_st,
+                        })
+                    }
+                }
+                if first_err is .Some(err) {
+                    fail err
+                }
+            },
+            .Stub => {},
+            .Memory { slot_id } => {
+                let _ = slot_id
+            },
+        }
+    }
+}

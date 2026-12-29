@@ -1,0 +1,667 @@
+namespace bleed.coreaudio
+
+/// Validated, device-resolved parameters for an active direct Process Tap route.
+@derive(Eq, Show)
+pub struct ResolvedRoutePlan {
+    pub output_device_uid: DeviceUid,
+    pub output_device_name: str,
+    pub sample_rate: f64,
+    pub buffer_frames: u32,
+    pub tap_channels: u16,
+    pub output_channels: u16,
+    pub tap_strategy: TapStrategy,
+}
+
+/// Internal payload carried by a linear `RouteToken`.
+@derive(Copy)
+priv enum RouteTokenKind {
+    Stub,
+    Memory { slot_id: u64 },
+    Live { tap_id: u32, aggregate_id: u32, io_proc_id: u64, bridge_box_id: u64 },
+}
+
+/// Linear token returned by `AudioSystem.open_route` and consumed by `AudioSystem.close_route`.
+pub linear struct RouteToken {
+    priv kind: RouteTokenKind,
+    priv actual_buffer_frames: u32,
+}
+
+/// Core Audio hardware discovery, process listing, and direct Process Tap route service.
+///
+/// Wired via `AudioSystem.Live` on macOS or `AudioSystem.Stub` / `AudioSystem.Memory` in tests.
+pub service AudioSystem {
+    fn list_devices() -> Vec<AudioDevice> fails { Error }
+    fn default_output_uid() -> Option<DeviceUid> fails { Error }
+    fn default_input_uid() -> Option<DeviceUid> fails { Error }
+    fn list_processes() -> Vec<AudioProcess> fails { Error }
+    fn current_pid() -> i32
+    fn current_bundle_id() -> Option<str>
+    fn supports_bundle_id_tap() -> bool
+    fn open_route(
+        spec: DirectRouteSpec,
+        plan: ResolvedRoutePlan,
+        move bridge: RtBridge,
+    ) -> RouteToken fails { Error }
+    fn close_route(move token: RouteToken, telemetry: RouteTelemetry) fails { Error }
+}
+
+/// Active direct `App -> Physical Output` Process Tap route.
+///
+/// Linear handle: must be terminated via `DirectRoute.stop(move route)` so Core Audio IOProcs,
+/// private Aggregate Devices, Process Taps, and real-time bridge state are always released.
+pub linear struct DirectRoute {
+    priv token: RouteToken,
+    priv plan: ResolvedRoutePlan,
+    priv mute_behavior: TapMuteBehavior,
+    priv telemetry: std.sync.Shared<RouteTelemetry>,
+}
+
+@inline
+pub fn DirectRoute.plan(route: DirectRoute) -> view ResolvedRoutePlan {
+    route.plan
+}
+
+@inline
+pub fn DirectRoute.mute_behavior(route: DirectRoute) -> TapMuteBehavior {
+    route.mute_behavior
+}
+
+@inline
+pub fn DirectRoute.metrics(route: DirectRoute) -> RouteMetrics {
+    std.sync.Shared.with<RouteTelemetry, RouteMetrics>(route.telemetry, { tel =>
+        tel.snapshot()
+    })
+}
+
+/// Diagnoses System Audio Recording permission over the delta since `baseline` (snapshotted when
+/// the target app started playing audio).
+pub fn DirectRoute.permission_state(
+    route: DirectRoute,
+    baseline: RouteMetrics,
+    target_running_output: bool,
+    silent_callback_threshold: u64,
+) -> PermissionState {
+    diagnose_permission(baseline, route.metrics(), target_running_output, silent_callback_threshold)
+}
+
+@inline
+pub fn DirectRoute.mute(route: DirectRoute) {
+    std.sync.Shared.with<RouteTelemetry, ()>(route.telemetry, { tel =>
+        tel.set_muted(true)
+    })
+}
+
+@inline
+pub fn DirectRoute.unmute(route: DirectRoute) {
+    std.sync.Shared.with<RouteTelemetry, ()>(route.telemetry, { tel =>
+        tel.set_muted(false)
+    })
+}
+
+pub fn DirectRoute.set_gain(route: DirectRoute, gain: f32) fails { Error } {
+    if !gain.is_finite() || gain < 0.0f32 {
+        fail .InvalidGain
+    }
+    std.sync.Shared.with<RouteTelemetry, ()>(route.telemetry, { tel =>
+        store_validated_gain(tel, gain)
+    })
+}
+
+/// Requests a clean micro-fade drain to `Idle` and atomic ring flush on the RT thread.
+@inline
+pub fn DirectRoute.request_stop(route: DirectRoute) {
+    std.sync.Shared.with<RouteTelemetry, ()>(route.telemetry, { tel =>
+        tel.set_stop_requested(true)
+    })
+}
+
+/// Re-enables playback after `request_stop`, flushing any stopped-window frames before re-priming.
+@inline
+pub fn DirectRoute.resume(route: DirectRoute) {
+    std.sync.Shared.with<RouteTelemetry, ()>(route.telemetry, { tel =>
+        tel.set_stop_requested(false)
+    })
+}
+
+/// Requests a clean micro-fade drain, stops Core Audio IO, destroys the private Aggregate Device
+/// and Process Tap, releases RT state, and returns the final `RouteMetrics` snapshot.
+pub fn DirectRoute.stop(move route: DirectRoute) -> RouteMetrics needs { AudioSystem } fails { Error } {
+    let DirectRoute { token, plan, mute_behavior, telemetry } = route
+    let _ = plan
+    let _ = mute_behavior
+    std.sync.Shared.with<RouteTelemetry, ()>(telemetry, { tel =>
+        tel.set_stop_requested(true)
+    })
+    let pending_token: Option<RouteToken> = .Some(move token)
+    let close_err: Option<Error> = std.sync.Shared.with<RouteTelemetry, Option<Error>>(
+        telemetry,
+        { tel =>
+            let taken: Option<RouteToken> = std.mem.replace(mut pending_token, .None)
+            match move taken {
+                .Some(tok) => try {
+                    AudioSystem.close_route(move tok, tel)?
+                    .None
+                } catch {
+                    err => .Some(err),
+                },
+                .None => .None,
+            }
+        },
+    )
+    match move pending_token {
+        .Some(tok) => {
+            let RouteToken { kind, actual_buffer_frames } = tok
+            let _ = kind
+            let _ = actual_buffer_frames
+        },
+        .None => {},
+    }
+    let final_metrics: RouteMetrics = std.sync.Shared.with<RouteTelemetry, RouteMetrics>(
+        telemetry,
+        { tel => tel.snapshot() },
+    )
+    std.sync.Shared.release(move telemetry)
+    if close_err is .Some(err) {
+        fail err
+    }
+    final_metrics
+}
+
+/// Enumerates physical audio devices, excluding virtual and aggregate devices.
+pub fn list_physical_devices() -> Vec<AudioDevice> needs { AudioSystem } fails { Error } {
+    let all: Vec<AudioDevice> = AudioSystem.list_devices()?
+    let out: Vec<AudioDevice> = []
+    for i in 0..all.len() {
+        if all[i].is_physical() {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+/// Looks up a device snapshot by its stable `DeviceUid`.
+pub fn find_device_by_uid(uid: DeviceUid) -> Option<AudioDevice> needs { AudioSystem } fails { Error } {
+    let all: Vec<AudioDevice> = AudioSystem.list_devices()?
+    for i in 0..all.len() {
+        if all[i].uid == uid {
+            return .Some(all[i].clone())
+        }
+    }
+    .None
+}
+
+/// Validates `spec`, resolves the target physical output device and tap strategy, pre-allocates
+/// the zero-allocation `RtBridge`, and starts a direct `App -> Physical Output` Process Tap route.
+pub fn start_direct_route(
+    move spec: DirectRouteSpec,
+) -> DirectRoute needs { AudioSystem } fails { Error } {
+    let device: AudioDevice = match find_device_by_uid(spec.output_device_uid)? {
+        .Some(d) => d,
+        .None => fail .DeviceNotFound { uid: spec.output_device_uid.as_str().to_owned() },
+    }
+    if !device.is_physical() {
+        fail .NotPhysicalDevice { uid: spec.output_device_uid.as_str().to_owned() }
+    }
+    let out_ch: u16 = device.output_channel_count()
+    if out_ch == 0u16 {
+        fail .NoOutputChannels { uid: spec.output_device_uid.as_str().to_owned() }
+    }
+    if !spec.output_channels.fits_device(out_ch) {
+        fail .ChannelMapOutOfRange {
+            max_channel: spec.output_channels.max_channel(),
+            device_channels: out_ch,
+        }
+    }
+    let tap_ch: u16 = spec.tap_format.channels()
+    let processes: Vec<AudioProcess> = AudioSystem.list_processes()?
+    let bundle_support: BundleTapSupport = if AudioSystem.supports_bundle_id_tap() {
+        .Native
+    } else {
+        .PidFallback
+    }
+    let strategy: TapStrategy = select_tap_strategy(
+        spec.target,
+        spec.process_restore,
+        bundle_support,
+        AudioSystem.current_pid(),
+        AudioSystem.current_bundle_id(),
+        processes.view_of(),
+    )?
+    let clamped_buf: u32 = device.buffer_frame_range.clamp(spec.preferred_buffer_frames)
+    let quantum_cap: u32 = {
+        let q4: u32 = clamped_buf.saturating_mul(4u32)
+        if q4 < 1024u32 { 1024u32 } else if q4 > MAX_RT_QUANTUM_FRAMES { MAX_RT_QUANTUM_FRAMES } else { q4 }
+    }
+
+    let telemetry: std.sync.Shared<RouteTelemetry> = std.sync.Shared.new(RouteTelemetry.new())
+    let bridge_telemetry: std.sync.Shared<RouteTelemetry> = std.sync.Shared.share(telemetry)
+    let bridge_res: Result<RtBridge, Error> = try {
+        .Ok(RtBridge.new(
+            tap_ch,
+            out_ch,
+            move spec.output_channels.clone(),
+            spec.ring_frames,
+            spec.stream_config,
+            quantum_cap,
+            move bridge_telemetry,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    let bridge: RtBridge = match bridge_res {
+        .Ok(b) => b,
+        .Err(err) => {
+            std.sync.Shared.release(move telemetry)
+            fail err
+        },
+    }
+
+    let plan: ResolvedRoutePlan = ResolvedRoutePlan {
+        output_device_uid: spec.output_device_uid.clone(),
+        output_device_name: device.name.clone(),
+        sample_rate: device.nominal_sample_rate,
+        buffer_frames: clamped_buf,
+        tap_channels: tap_ch,
+        output_channels: out_ch,
+        tap_strategy: move strategy,
+    }
+    let mute_behavior: TapMuteBehavior = spec.mute_behavior
+    let token_res: Result<RouteToken, Error> = try {
+        .Ok(AudioSystem.open_route(spec, plan, move bridge)?)
+    } catch {
+        err => .Err(err),
+    }
+    let token: RouteToken = match token_res {
+        .Ok(t) => t,
+        .Err(err) => {
+            std.sync.Shared.release(move telemetry)
+            fail err
+        },
+    }
+    if token.actual_buffer_frames > 0u32 {
+        plan.buffer_frames = token.actual_buffer_frames
+    }
+    DirectRoute {
+        token: move token,
+        plan: move plan,
+        mute_behavior,
+        telemetry: move telemetry,
+    }
+}
+
+/// Pure no-op `AudioSystem` layer for read-only smoke wiring with empty hardware inventory.
+pub layer AudioSystem.Stub: AudioSystem {
+    fn list_devices() -> Vec<AudioDevice> fails { Error } {
+        []
+    }
+    fn default_output_uid() -> Option<DeviceUid> fails { Error } {
+        .None
+    }
+    fn default_input_uid() -> Option<DeviceUid> fails { Error } {
+        .None
+    }
+    fn list_processes() -> Vec<AudioProcess> fails { Error } {
+        []
+    }
+    fn current_pid() -> i32 {
+        1i32
+    }
+    fn current_bundle_id() -> Option<str> {
+        .None
+    }
+    fn supports_bundle_id_tap() -> bool {
+        true
+    }
+    fn open_route(
+        _spec: DirectRouteSpec,
+        plan: ResolvedRoutePlan,
+        move bridge: RtBridge,
+    ) -> RouteToken fails { Error } {
+        bridge.release()
+        RouteToken { kind: .Stub, actual_buffer_frames: plan.buffer_frames }
+    }
+    fn close_route(move token: RouteToken, _telemetry: RouteTelemetry) fails { Error } {
+        let RouteToken { kind, actual_buffer_frames } = token
+        let _ = kind
+        let _ = actual_buffer_frames
+    }
+}
+
+/// Recorded active route entry inside `MemoryAudio` for deterministic verification.
+pub struct MemoryRouteRecord {
+    pub slot_id: u64,
+    pub mute_behavior: TapMuteBehavior,
+    pub plan: ResolvedRoutePlan,
+    pub open: bool,
+}
+
+priv fn release_bridge_opt(move opt: Option<RtBridge>) {
+    match opt {
+        .Some(b) => b.release(),
+        .None => {},
+    }
+}
+
+priv linear struct MemorySlot {
+    priv slot_id: u64,
+    priv mute_behavior: TapMuteBehavior,
+    priv plan: ResolvedRoutePlan,
+    priv bridge: Option<RtBridge>,
+}
+
+priv fn release_memory_slot(move slot: MemorySlot) {
+    let MemorySlot { slot_id, mute_behavior, plan, bridge } = slot
+    let _ = slot_id
+    let _ = mute_behavior
+    let _ = plan
+    release_bridge_opt(move bridge)
+}
+
+priv linear struct MemoryState {
+    priv devices: Vec<AudioDevice>,
+    priv default_output: Option<DeviceUid>,
+    priv default_input: Option<DeviceUid>,
+    priv processes: Vec<AudioProcess>,
+    priv self_pid: i32,
+    priv self_bundle_id: Option<str>,
+    priv supports_bundle_id: bool,
+    priv fail_open_status: Option<i32>,
+    priv next_slot_id: u64,
+    priv slots: Vec<MemorySlot>,
+}
+
+priv fn release_memory_state(move st: MemoryState) {
+    let MemoryState {
+        devices,
+        default_output,
+        default_input,
+        processes,
+        self_pid,
+        self_bundle_id,
+        supports_bundle_id,
+        fail_open_status,
+        next_slot_id,
+        slots,
+    } = st
+    let _ = devices
+    let _ = default_output
+    let _ = default_input
+    let _ = processes
+    let _ = self_pid
+    let _ = self_bundle_id
+    let _ = supports_bundle_id
+    let _ = fail_open_status
+    let _ = next_slot_id
+    std.Vec.drain_with<MemorySlot>(move slots, { move slot =>
+        release_memory_slot(move slot)
+    })
+}
+
+/// Stateful in-memory fixture backing `AudioSystem.Memory` for deterministic unit and RT bridge
+/// tests on any platform.
+pub linear struct MemoryAudio {
+    priv state: std.sync.Shared<std.sync.Mutex<MemoryState>>,
+}
+
+pub fn MemoryAudio.new() -> MemoryAudio {
+    let st: MemoryState = MemoryState {
+        devices: [],
+        default_output: .None,
+        default_input: .None,
+        processes: [],
+        self_pid: 9999i32,
+        self_bundle_id: .None,
+        supports_bundle_id: true,
+        fail_open_status: .None,
+        next_slot_id: 1u64,
+        slots: [],
+    }
+    MemoryAudio {
+        state: std.sync.Shared.new_mutex(move st),
+    }
+}
+
+pub fn MemoryAudio.release(move mem: MemoryAudio) {
+    let MemoryAudio { state } = mem
+    std.sync.Shared.release_mutex_with<MemoryState>(move state, { move st =>
+        release_memory_state(move st)
+    })
+}
+
+pub fn MemoryAudio.add_device(mem: MemoryAudio, move device: AudioDevice) {
+    let incoming: Option<AudioDevice> = .Some(move device)
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        let item: Option<AudioDevice> = std.mem.replace(mut incoming, .None)
+        if item is .Some(d) {
+            st.devices.push(move d)
+        }
+    })
+}
+
+pub fn MemoryAudio.set_default_output(mem: MemoryAudio, move uid: Option<DeviceUid>) {
+    let incoming: Option<DeviceUid> = move uid
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        st.default_output = std.mem.replace(mut incoming, .None)
+    })
+}
+
+pub fn MemoryAudio.set_default_input(mem: MemoryAudio, move uid: Option<DeviceUid>) {
+    let incoming: Option<DeviceUid> = move uid
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        st.default_input = std.mem.replace(mut incoming, .None)
+    })
+}
+
+pub fn MemoryAudio.add_process(mem: MemoryAudio, move process: AudioProcess) {
+    let incoming: Option<AudioProcess> = .Some(move process)
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        let item: Option<AudioProcess> = std.mem.replace(mut incoming, .None)
+        if item is .Some(p) {
+            st.processes.push(move p)
+        }
+    })
+}
+
+pub fn MemoryAudio.set_self_pid(mem: MemoryAudio, pid: i32) {
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        st.self_pid = pid
+    })
+}
+
+pub fn MemoryAudio.set_self_bundle_id(mem: MemoryAudio, move bundle_id: Option<str>) {
+    let incoming: Option<str> = move bundle_id
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        st.self_bundle_id = std.mem.replace(mut incoming, .None)
+    })
+}
+
+pub fn MemoryAudio.set_supports_bundle_id_tap(mem: MemoryAudio, supported: bool) {
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        st.supports_bundle_id = supported
+    })
+}
+
+pub fn MemoryAudio.set_fail_open_status(mem: MemoryAudio, status: Option<i32>) {
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        st.fail_open_status = status
+    })
+}
+
+pub fn MemoryAudio.route_records(mem: MemoryAudio) -> Vec<MemoryRouteRecord> {
+    std.sync.Shared.with_mutex<MemoryState, Vec<MemoryRouteRecord>>(mem.state, { mut st =>
+        let out: Vec<MemoryRouteRecord> = []
+        for i in 0..st.slots.len() {
+            out.push(MemoryRouteRecord {
+                slot_id: st.slots[i].slot_id,
+                mute_behavior: st.slots[i].mute_behavior,
+                plan: st.slots[i].plan.clone(),
+                open: st.slots[i].bridge is .Some,
+            })
+        }
+        out
+    })
+}
+
+/// Pumps one simulated real-time IOProc quantum through the open in-memory `RtBridge` at
+/// `slot_id`, writing interleaved hardware output frames into `out_interleaved`.
+pub fn MemoryAudio.pump_quantum(
+    mem: MemoryAudio,
+    slot_id: u64,
+    in_interleaved: [f32],
+    in_frames: u32,
+    mut out_interleaved: [f32],
+    out_frames: u32,
+) -> bool {
+    let taken: Option<RtBridge> = std.sync.Shared.with_mutex<MemoryState, Option<RtBridge>>(
+        mem.state,
+        { mut st =>
+            for i in 0..st.slots.len() {
+                if st.slots[i].slot_id == slot_id {
+                    return std.mem.replace(mut st.slots[i].bridge, .None)
+                }
+            }
+            .None
+        },
+    )
+    let .Some(bridge) = taken else {
+        return false
+    }
+    let b: RtBridge = move bridge
+    b.process_quantum(in_interleaved, in_frames, mut out_interleaved, out_frames)
+    let returned: Option<RtBridge> = .Some(move b)
+    std.sync.Shared.with_mutex<MemoryState, ()>(mem.state, { mut st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].slot_id == slot_id {
+                let prev: Option<RtBridge> = std.mem.replace(mut st.slots[i].bridge, std.mem.replace(mut returned, .None))
+                release_bridge_opt(move prev)
+                return
+            }
+        }
+    })
+    release_bridge_opt(move returned)
+    true
+}
+
+/// Pure stateful in-memory `AudioSystem` layer backed by `MemoryAudio`.
+pub layer AudioSystem.Memory(mem: MemoryAudio): AudioSystem {
+    fn list_devices() -> Vec<AudioDevice> fails { Error } {
+        std.sync.Shared.with_mutex<MemoryState, Vec<AudioDevice>>(mem.state, { mut st =>
+            let out: Vec<AudioDevice> = []
+            for i in 0..st.devices.len() {
+                out.push(st.devices[i].clone())
+            }
+            out
+        })
+    }
+
+    fn default_output_uid() -> Option<DeviceUid> fails { Error } {
+        std.sync.Shared.with_mutex<MemoryState, Option<DeviceUid>>(mem.state, { mut st =>
+            match st.default_output {
+                .Some(u) => .Some(u.clone()),
+                .None => .None,
+            }
+        })
+    }
+
+    fn default_input_uid() -> Option<DeviceUid> fails { Error } {
+        std.sync.Shared.with_mutex<MemoryState, Option<DeviceUid>>(mem.state, { mut st =>
+            match st.default_input {
+                .Some(u) => .Some(u.clone()),
+                .None => .None,
+            }
+        })
+    }
+
+    fn list_processes() -> Vec<AudioProcess> fails { Error } {
+        std.sync.Shared.with_mutex<MemoryState, Vec<AudioProcess>>(mem.state, { mut st =>
+            let out: Vec<AudioProcess> = []
+            for i in 0..st.processes.len() {
+                out.push(st.processes[i].clone())
+            }
+            out
+        })
+    }
+
+    fn current_pid() -> i32 {
+        std.sync.Shared.with_mutex<MemoryState, i32>(mem.state, { mut st =>
+            st.self_pid
+        })
+    }
+
+    fn current_bundle_id() -> Option<str> {
+        std.sync.Shared.with_mutex<MemoryState, Option<str>>(mem.state, { mut st =>
+            match st.self_bundle_id {
+                .Some(b) => .Some(b.clone()),
+                .None => .None,
+            }
+        })
+    }
+
+    fn supports_bundle_id_tap() -> bool {
+        std.sync.Shared.with_mutex<MemoryState, bool>(mem.state, { mut st =>
+            st.supports_bundle_id
+        })
+    }
+
+    fn open_route(
+        spec: DirectRouteSpec,
+        plan: ResolvedRoutePlan,
+        move bridge: RtBridge,
+    ) -> RouteToken fails { Error } {
+        let incoming_bridge: Option<RtBridge> = .Some(move bridge)
+        let res: Result<u64, Error> = std.sync.Shared.with_mutex<MemoryState, Result<u64, Error>>(
+            mem.state,
+            { mut st =>
+                if st.fail_open_status is .Some(os_status) {
+                    return .Err(.CoreAudio { operation: "AudioHardwareCreateProcessTap", os_status })
+                }
+                let id: u64 = st.next_slot_id
+                st.next_slot_id += 1u64
+                let b: Option<RtBridge> = std.mem.replace(mut incoming_bridge, .None)
+                st.slots.push(MemorySlot {
+                    slot_id: id,
+                    mute_behavior: spec.mute_behavior,
+                    plan: plan.clone(),
+                    bridge: move b,
+                })
+                .Ok(id)
+            },
+        )
+        release_bridge_opt(move incoming_bridge)
+        match res {
+            .Ok(slot_id) => RouteToken {
+                kind: .Memory { slot_id },
+                actual_buffer_frames: plan.buffer_frames,
+            },
+            .Err(err) => fail err,
+        }
+    }
+
+    fn close_route(move token: RouteToken, _telemetry: RouteTelemetry) fails { Error } {
+        let RouteToken { kind, actual_buffer_frames } = token
+        let _ = actual_buffer_frames
+        match move kind {
+            .Memory { slot_id } => {
+                let removed: Option<RtBridge> = std.sync.Shared.with_mutex<MemoryState, Option<RtBridge>>(
+                    mem.state,
+                    { mut st =>
+                        for i in 0..st.slots.len() {
+                            if st.slots[i].slot_id == slot_id {
+                                return std.mem.replace(mut st.slots[i].bridge, .None)
+                            }
+                        }
+                        .None
+                    },
+                )
+                release_bridge_opt(move removed)
+            },
+            .Stub => {},
+            .Live { tap_id, aggregate_id, io_proc_id, bridge_box_id } => {
+                let _ = tap_id
+                let _ = aggregate_id
+                let _ = io_proc_id
+                let _ = bridge_box_id
+            },
+        }
+    }
+}
